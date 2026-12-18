@@ -1,3 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">PBLabs</string>
+    <string name="logo_content_description">Logo PBLabs</string>
+
+    <!-- Splash & Compatibility -->
+    <string name="compat_checking">Memeriksa kompatibilitas runtime…</string>
+    <string name="compat_blocker_title">Perangkat Belum Memenuhi Syarat Runtime</string>
+    <string name="compat_retry">Periksa Ulang</string>
+
+    <!-- Auth Screen -->
+    <string name="auth_tab_login">Masuk</string>
+    <string name="auth_tab_register">Daftar</string>
+    <string name="auth_username_label">Nama Pengguna</string>
+    <string name="auth_password_label">Kata Sandi</string>
+    <string name="auth_email_label">Email (Opsional)</string>
+    <string name="auth_submit_login">Masuk ke PBLabs</string>
+    <string name="auth_submit_register">Buat Akun PBLabs</string>
+    <string name="auth_submitting">Mengautentikasi…</string>
+    <string name="auth_config_missing">Konfigurasi server backend belum disetel pada build ini.</string>
+    <string name="auth_error_empty_fields">Nama pengguna dan kata sandi wajib diisi.</string>
+    <string name="auth_toggle_password_show">Tampilkan kata sandi</string>
+    <string name="auth_toggle_password_hide">Sembunyikan kata sandi</string>
+
+    <!-- Loading Screen -->
+    <string name="loading_preparing">Mempersiapkan paket aset</string>
+    <string name="loading_verifying_manifest">Memverifikasi manifest Ed25519…</string>
+    <string name="loading_downloading">Mengunduh dan memverifikasi aset…</string>
+    <string name="loading_ready">Aset terverifikasi. Siap terhubung ke server.</string>
+    <string name="loading_retry">Coba Lagi</string>
+    <string name="loading_sign_out">Ganti Akun</string>
+
+    <!-- Fase 1 Hand-off Boundary Placeholder (WebView game runtime connects in Fase 2) -->
+    <string name="phase1_foundation_ready_title">Fondasi Native Siap</string>
+    <string name="phase1_foundation_ready_body">Sesi terenkripsi dan pemeriksaan runtime lulus. Integrasi WebView PBLabs akan diaktifkan pada Fase 2.</string>
+    <string name="phase1_account_label">Akun Aktif: %1$s</string>
+    <string name="phase1_thermal_label">Sensor Termal: %1$s</string>
+    <string name="phase1_webview_label">WebView Runtime: %1$s</string>
+    <string name="phase1_recheck_assets">Verifikasi Ulang Aset</string>
 </resources>
