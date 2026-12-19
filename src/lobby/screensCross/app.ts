@@ -67,6 +67,7 @@ export interface LobbyScreenCrossOptions {
   session: { token: Uint8Array; username: string };
   onBattle(net: PbBattleNet, room: RoomClient): void;
   onLocalPlay(map: MapId, bots: { botCount: number; botSkill: number }): void;
+  nativeHooks?: import("../../native/androidBridge.ts").NativeLobbyHooks;
 }
 
 type Pack = { root: GNode };
@@ -210,11 +211,26 @@ export class LobbyScreenCross {
       onBattle: (net, room) => { this.bgm?.pause(); opts.onBattle(net, room); },
       onLocalPlay: (map, bots) => { this.bgm?.pause(); opts.onLocalPlay(map, bots); },
       onOptions: () => { void this.openOptions(); },
-      onExit: () => { this.bgm?.pause(); this.ctl.dispose(); clearSession(); allowLeave(); location.reload(); },
+      onExit: () => {
+        this.bgm?.pause();
+        this.ctl.dispose();
+        clearSession();
+        allowLeave();
+        if (opts.nativeHooks) opts.nativeHooks.onExit();
+        else location.reload();
+      },
+      onAuthAck: opts.nativeHooks ? (res) => opts.nativeHooks!.onAuthAck(res) : undefined,
+      clearTokenAfterAuth: opts.nativeHooks?.clearTokenAfterAuth ?? false,
     });
     for (const ev of ["pointerdown", "keydown", "wheel"]) window.addEventListener(ev, () => this.ctl.touch(), { capture: true, passive: true });
     void this.boot();
     this.startBgm();
+    if (opts.nativeHooks) {
+      opts.nativeHooks.registerBgmController({
+        pause: () => this.bgm?.pause(),
+        resume: () => { if (this.bgm && this.bgmName) void this.bgm.play().catch(() => {}); },
+      });
+    }
   }
 
   private async openOptions(): Promise<void> {

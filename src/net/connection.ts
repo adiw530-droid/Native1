@@ -31,15 +31,36 @@ export const GW_OVERRIDE = ENV?.DEV === true;
  *  Game before USER_ENTER */
 export const enterTickets = new Map<bigint, string>();
 
+let nativeServerUrlOverride: string | null = null;
+
+/**
+ * In-memory backend WebSocket base injected by Android Native Auth Bridge when running under
+ * WebViewAssetLoader (where location.host is app.pblabs.local). Never persisted to storage or URL.
+ */
+export function setNativeServerUrl(url: string | null): void {
+  if (!url) {
+    nativeServerUrlOverride = null;
+    return;
+  }
+  const u = new URL(url.trim());
+  const isLoopback = u.hostname === "127.0.0.1" || u.hostname === "localhost";
+  let wsProto: string;
+  if (u.protocol === "https:" || u.protocol === "wss:") wsProto = "wss:";
+  else if (isLoopback && (u.protocol === "http:" || u.protocol === "ws:")) wsProto = "ws:";
+  else throw new Error("Unsupported backend URL scheme for native WebView");
+  nativeServerUrlOverride = `${wsProto}//${u.host}${u.pathname === "/" ? "" : u.pathname.replace(/\/+$/, "")}`;
+}
+
 /**
  * Same origin as the page in dev and production: /tcp (and /signal, /api) is proxied to the web backend by the
  * Vite dev server (vite.config.ts, server.proxy) or by scripts/serve-prod.mjs / the reverse proxy. ws:// or wss://
  * follows the page's protocol, so an https page never opens an insecure ws://host:8090 (mixed content).
- * The only exception is the explicit dev override ?gw=ws://host:port.
+ * The only exception is the explicit dev override ?gw=ws://host:port or an in-memory native bridge override.
  */
 export function defaultServerUrl(): string {
   const qs = GW_OVERRIDE && typeof location !== "undefined" ? new URLSearchParams(location.search).get("gw") : null;
   if (qs) return qs;
+  if (nativeServerUrlOverride) return nativeServerUrlOverride;
 
   if (typeof location === "undefined") return "ws://127.0.0.1:8090"; // Node tests: no page, talk to the local backend
   const proto = location.protocol === "https:" ? "wss:" : "ws:";

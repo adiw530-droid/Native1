@@ -26,9 +26,12 @@ import { installPwa } from "./pwa/install.ts";
 import { jsonOnce } from "./jsonOnce.ts";
 import { getSettings } from "./gameplay/settings.ts";
 import { initMobileSendButton } from "./mobileSendButton.ts";
+import { isNativeAndroidShell, startNativeAndroidSession, type NativeLobbyHooks } from "./native/androidBridge.ts";
 
-installAssetCache(); // prod only: service worker + persistent storage + "browser keeps no cache" warning
-installPwa(); // prod only: /sw.js (page + asset cache, PWA) in a build without VITE_ASSET_BASE
+if (!isNativeAndroidShell()) {
+  installAssetCache(); // prod only: service worker + persistent storage + "browser keeps no cache" warning
+  installPwa(); // prod only: /sw.js (page + asset cache, PWA) in a build without VITE_ASSET_BASE
+}
 initMobileSendButton();
 
 /** Common surface boot.ts needs from every lobby flow (LobbyScreenCross default, LobbyScreen ?lobby=web). */
@@ -339,7 +342,9 @@ const params = new URLSearchParams(location.search);
 // Default = login/lobby flow. ?playtest (or ?play, #play) = straight into a local match with bots;
 // ?playtest=all = every weapon + every battle item (Quick Change, Respawn, HP/Defense/Ammo coupons...) active.
 // ?play=fist = the same local match with the Clube da Luta loadout (bare fist 323001 only)
-if (params.has("playtest") || params.has("play") || location.hash === "#play") {
+if (isNativeAndroidShell()) {
+  startNativeAndroidSession((session, nativeHooks) => openLobby(session, nativeHooks), fatal);
+} else if (params.has("playtest") || params.has("play") || location.hash === "#play") {
   const all = params.get("playtest") === "all" || params.get("play") === "all";
   playLocal(undefined, undefined, all, undefined, all, params.get("play") === "fist");
 } else if (params.has("manual")) {
@@ -350,9 +355,9 @@ if (params.has("playtest") || params.has("play") || location.hash === "#play") {
   void showAccountScreen().then((session) => openLobby(session)).catch(fatal);
 }
 
-function openLobby(session?: LobbyScreenOptions["session"]): void {
+function openLobby(session?: LobbyScreenOptions["session"], nativeHooks?: NativeLobbyHooks): void {
   // ?lobby= in the URL wins; without it, Configuração > Interface (settings.lobbyUi, read once per load)
-  const variant = params.get("lobby") ?? getSettings().lobbyUi;
+  const variant = nativeHooks ? "cross" : (params.get("lobby") ?? getSettings().lobbyUi);
   let screen: LobbyScreenLike;
   // F2 in the lobby: offline test launcher (ui/devLauncher.ts)
   window.addEventListener("keydown", (e) => {
@@ -367,6 +372,11 @@ function openLobby(session?: LobbyScreenOptions["session"]): void {
     screen = new LobbyScreen({ onPlay: () => playLocal(screen), onBattle, session });
   } else {
     // the lobby controller (core/controller.ts: state and protocol only) drawn with the Point Blank Cross i3Gui windows (lobby/screensCross)
-    void import("./lobby/screensCross/app.ts").then((m) => { screen = new m.LobbyScreenCross({ session, onBattle, onLocalPlay: (map, bots) => playLocal(screen, map, false, bots) }); }).catch(fatal);
+    void import("./lobby/screensCross/app.ts")
+      .then((m) => { screen = new m.LobbyScreenCross({ session, nativeHooks, onBattle, onLocalPlay: (map, bots) => playLocal(screen, map, false, bots) }); })
+      .catch((err) => {
+        if (nativeHooks?.clearTokenAfterAuth) session.token.fill(0);
+        fatal(err);
+      });
   }
 }

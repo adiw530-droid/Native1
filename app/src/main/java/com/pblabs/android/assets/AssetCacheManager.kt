@@ -4,6 +4,9 @@ import android.content.Context
 import com.pblabs.android.config.PblabsConfig
 import com.pblabs.android.security.CryptoTokenStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -40,7 +43,11 @@ data class ContentRangeSpec(
 )
 
 sealed class AssetSyncResult {
-  data class Ready(val manifestVersion: Long, val activeDir: File) : AssetSyncResult()
+  data class Ready(
+    val manifestVersion: Long,
+    val activeDir: File,
+    val verifiedManifest: VerifiedAssetManifest? = null,
+  ) : AssetSyncResult()
   data class Failed(val reason: String) : AssetSyncResult()
 }
 
@@ -74,6 +81,7 @@ class AssetCacheManager(
   private val stagingBaseDir = File(rootDir, "staging")
   private val metaDir = File(rootDir, "meta")
   private val activeVersionFile = File(metaDir, "active_version.txt")
+  private val syncMutex = Mutex()
 
   fun activeDirectory(): File = activeDir
 
@@ -96,10 +104,12 @@ class AssetCacheManager(
     tokenStore: CryptoTokenStore,
     onProgress: (AssetSyncProgress) -> Unit,
   ): AssetSyncResult =
-    withContext(Dispatchers.IO) {
-      rootDir.mkdirs()
-      metaDir.mkdirs()
-      onProgress(AssetSyncProgress(AssetSyncStage.VERIFYING_MANIFEST, 0, 0L, 0L))
+    syncMutex.withLock {
+      withContext(Dispatchers.IO) {
+        coroutineContext.ensureActive()
+        rootDir.mkdirs()
+        metaDir.mkdirs()
+        onProgress(AssetSyncProgress(AssetSyncStage.VERIFYING_MANIFEST, 0, 0L, 0L))
 
       if (!PblabsConfig.isValidBackendUrl(config.assetManifestUrl, allowLoopbackHttpForTest)) {
         val msg = "URL manifest aset tidak valid."
@@ -139,7 +149,7 @@ class AssetCacheManager(
       if (currentActiveVersion() == verified.manifestVersion && verifyAllFilesInDir(activeDir, verified.files)) {
         tokenStore.setLastVerifiedManifestVersion(verified.manifestVersion)
         onProgress(AssetSyncProgress(AssetSyncStage.READY, 100, totalBytes, totalBytes))
-        return@withContext AssetSyncResult.Ready(verified.manifestVersion, activeDir)
+        return@withContext AssetSyncResult.Ready(verified.manifestVersion, activeDir, verified)
       }
 
       val stageDir = File(stagingBaseDir, "v${verified.manifestVersion}")
@@ -193,11 +203,14 @@ class AssetCacheManager(
             url = "${verified.baseUrl}/${entry.path}",
             partFile = partFile,
             expectedSize = entry.size,
+            onCheckActive = { coroutineContext.ensureActive() },
             onBytesAdvanced = { fileBytes ->
               val currentTotal = (completedBytes + fileBytes).coerceAtMost(totalBytes)
               onProgress(progress(AssetSyncStage.DOWNLOADING, currentTotal, totalBytes, entry.path))
             },
           )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+          throw e
         } catch (e: Exception) {
           return@withContext fail(onProgress, "Unduhan ${entry.path} gagal: ${e.message}")
         }
@@ -228,21 +241,25 @@ class AssetCacheManager(
         completedBytes += entry.size
       }
 
+      coroutineContext.ensureActive()
       onProgress(progress(AssetSyncStage.SWAPPING, totalBytes, totalBytes, ""))
       if (!atomicSwapStagingToActive(stageDir, verified.manifestVersion)) {
         return@withContext fail(onProgress, "Gagal melakukan atomic swap direktori aset; versi aktif sebelumnya dipertahankan.")
       }
       tokenStore.setLastVerifiedManifestVersion(verified.manifestVersion)
       onProgress(AssetSyncProgress(AssetSyncStage.READY, 100, totalBytes, totalBytes))
-      AssetSyncResult.Ready(verified.manifestVersion, activeDir)
+      AssetSyncResult.Ready(verified.manifestVersion, activeDir, verified)
+      }
     }
 
   private fun downloadWithRangeResume(
     url: String,
     partFile: File,
     expectedSize: Long,
+    onCheckActive: () -> Unit = {},
     onBytesAdvanced: (Long) -> Unit,
   ) {
+    onCheckActive()
     if (expectedSize == 0L) {
       partFile.writeBytes(ByteArray(0))
       onBytesAdvanced(0L)
@@ -272,11 +289,11 @@ class AssetCacheManager(
           if (cr.start != resumeOffset || cr.total != expectedSize || cr.end >= expectedSize) {
             throw IllegalStateException("Rentang Content-Range tidak cocok: $crHeader")
           }
-          appendStream(res.body?.byteStream() ?: throw IllegalStateException("Body 206 kosong"), partFile, resumeOffset, onBytesAdvanced)
+          appendStream(res.body?.byteStream() ?: throw IllegalStateException("Body 206 kosong"), partFile, resumeOffset, onCheckActive, onBytesAdvanced)
         }
         200 -> {
           if (partFile.exists()) partFile.delete()
-          appendStream(res.body?.byteStream() ?: throw IllegalStateException("Body 200 kosong"), partFile, 0L, onBytesAdvanced)
+          appendStream(res.body?.byteStream() ?: throw IllegalStateException("Body 200 kosong"), partFile, 0L, onCheckActive, onBytesAdvanced)
         }
         else -> throw IllegalStateException("HTTP ${res.code} saat mengunduh aset")
       }
@@ -287,6 +304,7 @@ class AssetCacheManager(
     input: java.io.InputStream,
     partFile: File,
     startOffset: Long,
+    onCheckActive: () -> Unit,
     onBytesAdvanced: (Long) -> Unit,
   ) {
     var written = startOffset
@@ -295,6 +313,7 @@ class AssetCacheManager(
       val buf = ByteArray(16 * 1024)
       input.use { stream ->
         while (true) {
+          onCheckActive()
           val read = stream.read(buf)
           if (read <= 0) break
           raf.write(buf, 0, read)

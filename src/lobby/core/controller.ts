@@ -72,6 +72,9 @@ export interface Lobby2017Deps {
   /** Opções button: the shell opens the classic Option window (game/classicOptionWindow.ts) */
   onOptions?(): void;
   persistCatalog?: boolean;
+  /** Android native shell: notify bridge of Op 1281 LOGIN_ACK outcome and wipe token buffer once authenticated. */
+  onAuthAck?(res: LoginResult): void;
+  clearTokenAfterAuth?: boolean;
 }
 
 export { conditionText };
@@ -336,7 +339,13 @@ export class Lobby2017 {
     // start() runs again on the refresh button: drop the previous Auth socket first, or every press leaks one.
     if (this.auth) { this.auth.conn.onClose = null; this.auth.conn.close(); this.auth = null; }
     const auth = (this.auth = new AuthClient(this.deps.serverUrl));
-    const res = await auth.connectAndLogin({ token: this.deps.token, mac: this.deps.mac, width: 1024, height: 768 });
+    let res: LoginResult;
+    try {
+      res = await auth.connectAndLogin({ token: this.deps.token, mac: this.deps.mac, width: 1024, height: 768 });
+    } finally {
+      if (this.deps.clearTokenAfterAuth) this.deps.token.fill(0);
+    }
+    this.deps.onAuthAck?.(res);
     if (!res.ok) throw new Error(`Login refused: ${res.errorName}`);
     this.login = res;
     try { this.authMeta = await auth.fetchMeta(); } catch (e) { this.authMeta = null; console.warn("[lobby2017] Auth meta failed", e); }
@@ -364,6 +373,7 @@ export class Lobby2017 {
 
   dispose(): void {
     this.disposed = true;
+    if (this.deps.clearTokenAfterAuth) this.deps.token.fill(0);
     this.teardown();
   }
 
@@ -550,6 +560,10 @@ export class Lobby2017 {
         this.say(S.waitState);
         await new Promise((r) => setTimeout(r, ms)); // > the server's 5 s connect throttle per IP
         if (this.disposed) return;
+        if (this.deps.clearTokenAfterAuth && this.deps.token.every((b) => b === 0)) {
+          this.deps.onExit();
+          return;
+        }
         try {
           await this.loginAuth();
           const s = to ? this.servers.find((x) => x.index === to.server) : undefined;

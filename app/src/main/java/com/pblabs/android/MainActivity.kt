@@ -23,8 +23,10 @@ import com.pblabs.android.ui.MainViewModel
 import com.pblabs.android.ui.screens.AssetLoadingScreen
 import com.pblabs.android.ui.screens.AuthScreen
 import com.pblabs.android.ui.screens.FoundationReadyScreen
+import com.pblabs.android.ui.screens.GameWebViewScreen
 import com.pblabs.android.ui.screens.ROUTE_AUTH
 import com.pblabs.android.ui.screens.ROUTE_FOUNDATION_READY
+import com.pblabs.android.ui.screens.ROUTE_GAME_WEBVIEW
 import com.pblabs.android.ui.screens.ROUTE_LOADING
 import com.pblabs.android.ui.screens.ROUTE_SPLASH
 import com.pblabs.android.ui.screens.SplashScreen
@@ -92,6 +94,19 @@ class MainActivity : ComponentActivity() {
                 onRecheckAssets = vm::startAssetSync,
                 onSignOut = vm::signOut,
               )
+            }
+            composable(ROUTE_GAME_WEBVIEW) {
+              val holder = state.webViewSession
+              if (holder != null) {
+                GameWebViewScreen(
+                  webViewHost = holder.host,
+                  bridgeController = holder.bridgeController,
+                  criticalAssetError = state.criticalAssetError,
+                  onRecoverHost = vm::recoverWebViewSession,
+                  onRecheckAssets = vm::startAssetSync,
+                  onSignOut = vm::signOut,
+                )
+              }
             }
           }
         }

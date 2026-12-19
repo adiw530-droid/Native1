@@ -30,7 +30,20 @@
     <string name="loading_retry">Coba Lagi</string>
     <string name="loading_sign_out">Ganti Akun</string>
 
-    <!-- Fase 1 Hand-off Boundary Placeholder (WebView game runtime connects in Fase 2) -->
+    <!-- Fase 2 WebView Runtime & Recovery -->
+    <string name="webview_probing_title">Menyiapkan Runtime 3D &amp; Autentikasi</string>
+    <string name="webview_probing_body">Memeriksa WebGL2, WebAssembly, ES2022, dan sinkronisasi sesi protokol…</string>
+    <string name="webview_compat_failed_title">WebView Tidak Memenuhi Syarat WebGL2 / WASM</string>
+    <string name="webview_auth_failed_title">Autentikasi Protokol Gagal</string>
+    <string name="webview_asset_failed_title">Aset Kritis Gagal Diverifikasi</string>
+    <string name="webview_crash_title">Proses Renderer WebView Terhenti</string>
+    <string name="webview_crash_body_crashed">Renderer WebView mengalami crash dan telah diisolasi agar aplikasi tetap aman.</string>
+    <string name="webview_crash_body_reclaimed">Sistem menghentikan proses renderer WebView untuk menghemat memori.</string>
+    <string name="webview_crash_limit">Renderer berhenti berulang kali (%1$d kali). Periksa aset/kompatibilitas sebelum mencoba ulang.</string>
+    <string name="webview_recover_button">Pulihkan Sesi</string>
+    <string name="webview_back_loading">Verifikasi Aset Ulang</string>
+
+    <!-- Fase 1 Hand-off Boundary Placeholder (tetap dipertahankan untuk kompatibilitas referensi) -->
     <string name="phase1_foundation_ready_title">Fondasi Native Siap</string>
     <string name="phase1_foundation_ready_body">Sesi terenkripsi dan pemeriksaan runtime lulus. Integrasi WebView PBLabs akan diaktifkan pada Fase 2.</string>
     <string name="phase1_account_label">Akun Aktif: %1$s</string>
