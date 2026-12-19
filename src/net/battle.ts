@@ -282,6 +282,9 @@ export class PbBattleNet implements NetAdapter {
   /** room leader slot the P2P link was opened to (the host); a link that dies while it is still the leader is a stall */
   private hostSlot = -1;
   private failingOver = false;
+  private handoffMinEpoch = 1;
+  private readonly seenHandoffEpochs = new Set<number>();
+  private readonly seenHandoffXids = new Set<string>();
   private disposed = false;
 
   // ---- AI slots (AI rooms): the bots live in ONE client, the P2P match host, and travel as ordinary slot records
@@ -539,11 +542,23 @@ export class PbBattleNet implements NetAdapter {
       const next = room.leaderSlot;
       if (this.p2p?.host && next !== me && next >= 0 && next < 18 && room.slots[next]?.nick) {
         // old host: give the new leader the core, then become its guest
+        this.handoffMinEpoch = Math.max(this.handoffMinEpoch, 2);
         try { await this.p2p.host.handoff(next); } catch (e) { console.warn("[p2p] handoff failed, the new leader starts a fresh core:", (e as Error).message); }
       } else if (next === me && !this.p2p?.host) {
         // new leader: the snapshot comes before the host role opens on /signal (the old host's socket holds it until then)
         const { awaitHandoff } = await import("../p2p/session.ts");
-        restore = await awaitHandoff({ serverUrl: this.link.serverUrl, session: this.link.session, log: this.p2pOpts.log });
+        restore = await awaitHandoff({
+          serverUrl: this.link.serverUrl,
+          session: this.link.session,
+          expectedFrom: lost,
+          minEpoch: this.handoffMinEpoch,
+          seenEpochs: this.seenHandoffEpochs,
+          seenXids: this.seenHandoffXids,
+          log: this.p2pOpts.log,
+        });
+        if (restore?.hostEpoch !== undefined) {
+          this.handoffMinEpoch = Math.max(this.handoffMinEpoch, restore.hostEpoch + 1);
+        }
       }
     }
     this.p2p?.stop();

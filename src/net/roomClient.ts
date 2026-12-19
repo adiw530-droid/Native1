@@ -921,11 +921,6 @@ export class RoomClient {
     this.game.conn.send(RoomOp.BATTLE_MISSION_BOMB_UNINSTALL_REQ, new PacketWriter(8).writeD(slot));
   }
 
-  /** 5199 (web-only, F2 test menu): 1 = explode the planted C4 now, 2 = end the round. The server answers with the normal ACKs. */
-  devBomb(action: 1 | 2): void {
-    this.game.conn.send(5199, new PacketWriter(4).writeC(action));
-  }
-
   giveUp(): void {
     // the TCP session may already be gone (server closed it): leaving must still work, the server removed us on its side
     try { this.game.conn.send(RoomOp.BATTLE_GIVEUPBATTLE_REQ, new PacketWriter().writeD(0)); } catch (e) { console.warn("[room] giveUp:", (e as Error).message); }

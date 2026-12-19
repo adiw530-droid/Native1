@@ -176,6 +176,74 @@ export const config = {
   voteMinRank: Number(env("PB_VOTE_MIN_RANK", "5")),
 };
 
+const WEAK_SECRETS = new Set(["", "changeme", "change-me", "secret", "default", "password", "postgres", "test", "example", "dev"]);
+
+export function isProductionEnv(source: Record<string, string | undefined> = process.env): boolean {
+  return source.NODE_ENV === "production" || source.PB_ENV === "production";
+}
+
+function isValidHttpsOrigin(origin: string): boolean {
+  if (!origin || origin.includes("*") || origin.endsWith("/")) return false;
+  try {
+    const u = new URL(origin);
+    return u.protocol === "https:" && u.pathname === "/" && !u.search && !u.hash && u.origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+/** Validates mandatory production security settings. Returns safe violation messages without secret values. */
+export function validateProductionConfig(source: Record<string, string | undefined> = process.env): string[] {
+  if (!isProductionEnv(source)) return [];
+  const errors: string[] = [];
+
+  const origins = (source.PB_WEB_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (origins.length === 0) {
+    errors.push("PB_WEB_ORIGINS is required in production (dev allowlist fallback disabled)");
+  } else if (origins.some((o) => !isValidHttpsOrigin(o))) {
+    errors.push("PB_WEB_ORIGINS entries must be exact https:// origins without wildcards or paths");
+  }
+
+  const secret = (source.PB_TICKET_SECRET ?? "").trim();
+  const isHex = /^[0-9a-fA-F]+$/.test(secret) && secret.length % 2 === 0;
+  const secretBytes = isHex ? secret.length / 2 : Buffer.byteLength(secret, "utf8");
+  if (!secret || WEAK_SECRETS.has(secret.toLowerCase()) || secretBytes < 32) {
+    errors.push("PB_TICKET_SECRET must be set to a strong non-default secret (>= 32 bytes) in production");
+  }
+
+  const dbUrl = (source.PB_DB_URL ?? "").trim();
+  const dbPass = (source.PB_DB_PASS ?? "").trim();
+  if (!dbUrl && (!dbPass || WEAK_SECRETS.has(dbPass.toLowerCase()))) {
+    errors.push("PB_DB_URL or a non-default PB_DB_PASS is required in production");
+  }
+
+  const turnUrls = (source.TURN_URLS ?? "").trim();
+  const turnUser = (source.TURN_USERNAME ?? "").trim();
+  const turnCred = (source.TURN_CREDENTIAL ?? "").trim();
+  if (turnUrls) {
+    if (!turnUser || !turnCred || WEAK_SECRETS.has(turnCred.toLowerCase()) || turnCred.length < 12) {
+      errors.push("TURN_USERNAME and a strong non-default TURN_CREDENTIAL are required when TURN_URLS is set in production");
+    }
+  }
+  const cfKey = (source.CF_TURN_KEY_ID ?? "").trim();
+  const cfTok = (source.CF_TURN_API_TOKEN ?? "").trim();
+  if ((cfKey && !cfTok) || (!cfKey && cfTok)) {
+    errors.push("CF_TURN_KEY_ID and CF_TURN_API_TOKEN must both be configured together");
+  }
+  if (source.PB_ALLOW_LEGACY_HANDOFF === "1") {
+    errors.push("PB_ALLOW_LEGACY_HANDOFF is forbidden in production");
+  }
+
+  return errors;
+}
+
+export function assertProductionConfig(source: Record<string, string | undefined> = process.env): void {
+  const errors = validateProductionConfig(source);
+  if (errors.length > 0) {
+    throw new Error(`Production config invalid:\n- ${errors.join("\n- ")}`);
+  }
+}
+
 /** DateTimeUtil.Now + "0000" as uint, local time like the C# server. */
 export function yyMMdd0000(d = new Date()): number {
   const p = (n: number) => String(n).padStart(2, "0");

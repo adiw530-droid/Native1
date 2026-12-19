@@ -78,15 +78,16 @@ export interface P2PHandle {
 
 /** The new leader, before it hosts: listens for the old host's snapshot on /signal (as a guest of its own slot; the host
  * role is only taken afterwards). null when none arrives in `ms` or /signal is not reachable: then it is the fresh-core takeover. */
-export async function awaitHandoff(o: { serverUrl: string; session: MatchSession; ms?: number; log?: (line: string) => void }): Promise<HandoffEnvelope | null> {
+export async function awaitHandoff(o: { serverUrl: string; session: MatchSession; ms?: number; expectedFrom?: number; minEpoch?: number; seenEpochs?: Set<number>; seenXids?: Set<string>; log?: (line: string) => void }): Promise<HandoffEnvelope | null> {
   const log = o.log ?? ((l: string) => console.log(`[p2p] ${l}`));
   let sig: WebSignaling | null = null;
   try {
     sig = new WebSignaling(o.serverUrl, signalRoomKey(o.session.uniqueRoomId, o.session.roomSeed), "guest", o.session.slot, o.session.signalTicket);
     sig.onError = () => {}; // NO_HOST etc.: nothing to offer, only listening
     const wait = o.ms ?? 1500; // ends as soon as the snapshot is complete; the timeout only matters when the old host is gone
-    const got = await Promise.race([sig.ready.then(() => receiveHandoff(sig!, wait)), new Promise<null>((r) => setTimeout(() => r(null), wait + 1000))]);
-    log(got ? `handoff from slot ${got.from}: ${got.core.rooms.length} room(s) restored` : "no handoff snapshot: fresh match core");
+    const opts = { strict: true, expectedFrom: o.expectedFrom, minEpoch: o.minEpoch, seenEpochs: o.seenEpochs, seenXids: o.seenXids };
+    const got = await Promise.race([sig.ready.then(() => receiveHandoff(sig!, wait, opts)), new Promise<null>((r) => setTimeout(() => r(null), wait + 1000))]);
+    log(got ? `handoff from slot ${got.from} (epoch ${got.hostEpoch ?? "?"}): ${got.core.rooms.length} room(s) restored` : "no handoff snapshot: fresh match core");
     return got;
   } catch (e) {
     log(`handoff listen failed (${(e as Error).message}): fresh match core`);
@@ -165,19 +166,27 @@ export async function openP2P(o: P2POptions): Promise<P2PHandle> {
   log(`room ${key}: hosting the match (slot ${session.slot}) — guests connect over WebRTC`);
   const transport = local.peer("leader");
   const unlock = keepAlive();
+  const hostEpoch = (o.restore?.hostEpoch ?? 0);
   let stopped = false;
   const handoff = async (to: number): Promise<void> => {
     if (stopped) return;
     const core = await local.snapshot();
     stopped = true;
     unlock();
-    const env: HandoffEnvelope = { v: HANDOFF_VERSION, from: session.slot, core, bridge: bridge?.exportState() ?? { spawned: [] } };
+    const env: HandoffEnvelope = {
+      v: HANDOFF_VERSION,
+      from: session.slot,
+      hostEpoch: hostEpoch + 1,
+      expiresAt: Date.now() + 10_000,
+      core,
+      bridge: bridge?.exportState() ?? { spawned: [] },
+    };
     // from here the core must not serve: what it did after the snapshot is not in it
     bridge?.dispose();
     rtc.dropGuests("host handoff");
     local.stop();
     try { await sendHandoff(sig, to, env); } finally { rtc.close(); }
-    log(`handoff to slot ${to} sent`);
+    log(`handoff to slot ${to} (epoch ${env.hostEpoch}) sent`);
   };
   return {
     transport, leader, host: { local, rtc, bridge, handoff },

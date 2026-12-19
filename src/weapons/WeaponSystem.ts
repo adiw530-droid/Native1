@@ -23,7 +23,6 @@ import { createWeaponModel, dualFire } from "./worldModel";
 
 import { pbHitDamage } from "../game/damage";
 import { fxFireDelay, fxPct, titleFxLive } from "../gameplay/titleFx";
-import { gmActive, gmHooks } from "../game/gmCheats";
 import { blastPoints, type BlastPoints } from "../game/hitbox";
 import type { Actor } from "../game/types";
 import { actorHelmetDefense } from "../game/actorEquip";
@@ -669,7 +668,7 @@ export class WeaponSystem {
 
   /** Reload time of a weapon with the current item effects (s; per shell for shell-by-shell weapons). */
   reloadTimeOf(def: WeaponDef): number {
-    return (def.params.reloadTime / pbReloadScale(this.itemFx)) * (gmActive()?.noReload ? 0.02 : 1); // GM no reload
+    return def.params.reloadTime / pbReloadScale(this.itemFx);
   }
 
   private startChange(def: WeaponDef) {
@@ -770,12 +769,6 @@ export class WeaponSystem {
   update(dt: number, input: WeaponInput): void {
     this.time += dt;
     this.lastInput = input;
-    { // GM infinite ammo: magazine + reserve of the weapon in hand are topped up every frame (firearms only)
-      const gs = this.slots[this.cur];
-      if (gs && gmActive()?.infAmmo && gs.def.family !== "KNIFE" && gs.def.family !== "GRENADE" && !isMissionWeapon(gs.def.id)) {
-        gs.ammo = Math.max(gs.ammo, gs.def.loadedBullet); gs.reserve = Math.max(gs.reserve, gs.def.totalBullet);
-      }
-    }
     this.syncCamera(); // re-apply recoil offset so the shot direction includes it
 
     if (input.slot !== undefined && input.slot !== null) this.switchTo(input.slot);
@@ -1127,9 +1120,6 @@ export class WeaponSystem {
       s.reserve > 0 && s.ammo < s.def.loadedBullet;
   }
 
-  /** GM rapid fire multiplier (1 = off) */
-  private gmRapid(): number { const g = gmActive(); return g?.rapidFire ? Math.max(1, g.rapidFireMult) : 1; }
-
   startReload(): boolean {
     const s = this.slots[this.cur];
     if (!this.canReload(s)) return false;
@@ -1146,7 +1136,6 @@ export class WeaponSystem {
     // partial magazine: the same LoadMag state (PB has no empty/tactical variants); the missing rounds come at the end
     this.reloadDuration = p.reloadPerShell ? rt * (s.def.loadedBullet - s.ammo) + 0.3 : rt;
     this.reloadTimer = p.reloadPerShell ? rt + 0.3 : rt;
-    if (gmActive()?.noReload) { this.reloadDuration = 0.02; this.reloadTimer = 0.02; } // GM no reload: loads on the next frame
     this.emit(this.reloadL, { weapon: s.def, phase: "start", ammo: s.ammo, reserve: s.reserve, reloadTime: rt });
     // the weapon AI's own LoadMag sounds (Remove / Load / ReLoad at their state times); shells replay it per shell
     this.reloadEv = this.stateSounds("reload", rt, () => this.reloading, p.reloadPerShell ? 0.3 : 0);
@@ -1232,7 +1221,7 @@ export class WeaponSystem {
   private updateGun(s: SlotState, input: WeaponInput, speed: number, grounded: boolean, dt: number) {
     if (this.reloading) return;
     const mode = s.def.fireMode;
-    const delay = fxFireDelay(s.def.fireDelay) / this.gmRapid(); // + equipped-title Fire_Speed; GM rapid fire
+    const delay = fxFireDelay(s.def.fireDelay); // + equipped-title Fire_Speed
     let want = false;
     if (mode === "auto") want = input.fire;
     else if (mode === "burst") {
@@ -1289,7 +1278,7 @@ export class WeaponSystem {
     s.ammo -= guns.length;
     // NeedToLoadBullet weapons (bolt / pump) cycle LoadBulletTime after the shot; bursts pause AutoFireDelay at the end
     // LoadBullet (bolt / pump) also runs at the Quick Change Reload scale (OnActionLoadBullet 0xa0d2d0)
-    const cycle = (p.loadBulletTime !== undefined ? Math.max(fxFireDelay(def.fireDelay), p.loadBulletTime / pbReloadScale(this.itemFx)) : fxFireDelay(def.fireDelay)) / this.gmRapid();
+    const cycle = p.loadBulletTime !== undefined ? Math.max(fxFireDelay(def.fireDelay), p.loadBulletTime / pbReloadScale(this.itemFx)) : fxFireDelay(def.fireDelay);
     // the FireDelay itself is the fireT gate (updateGun); nextFire only holds the bolt / pump cycle and the burst pause
     this.nextFire = def.fireMode === "burst" && this.burstLeft === 0 ? this.time + Math.max(cycle, p.burstDelay ?? 0)
       : p.loadBulletTime !== undefined ? this.time + cycle : 0;
@@ -1324,9 +1313,7 @@ export class WeaponSystem {
     const muzzles = guns.map(muzzleOf);
     for (const muzzle of muzzles) for (let i = 0; i < pellets; i++) {
       off = pbShotOffsets(dev, this.rng);
-      const gmx = gmActive(); // GM silent aim / no spread: the bullet leaves along the target head / the crosshair
-      const gmAim = gmx?.silentAim ? gmHooks.aimDir?.(origin, fwd) ?? null : null;
-      const dir = gmAim ? gmAim.clone() : gmx?.noSpread ? fwd.clone() : fwd.clone().applyAxisAngle(right, off.pitch * DEG).applyAxisAngle(up, off.yaw * DEG).normalize();
+      const dir = fwd.clone().applyAxisAngle(right, off.pitch * DEG).applyAxisAngle(up, off.yaw * DEG).normalize();
       const end = this.traceBullet(def, origin, dir);
       // every pellet: the FireCollision loop (0x606e77..0x60719e) runs DoLineCollision 0x60f700 -> AddBulletTrace per bullet
       this.effects.tracer(muzzle, end);
@@ -1438,7 +1425,6 @@ export class WeaponSystem {
 
   /** 0x60abb0 -> 0x60a950: does this bullet go through the wall it hit at `dist` (maxDist = the walk's range)? */
   private wallPasses(def: WeaponDef, collider: RAPIER.Collider, dist: number, maxDist: number): boolean {
-    if (gmActive()?.wallbang) return true; // GM wallbang: every wall / prop lets the bullet through
     if (classSkipsWallTest(def.classType)) return false;
     // props and colliders without a surfaces.json terrain entry count as solid [INFERIDO: the props' own terrain is not exported]
     const t = terrainOfCollider(collider.handle);
@@ -1488,12 +1474,12 @@ export class WeaponSystem {
       if (h1 && h1.dist <= maxDist) {
         if (this.wallPasses(def, h1.hit.collider, h1.dist, maxDist)) {
           // the next wall, cast from h1 + dir * 0.01: it stops the bullet only inside half the range left (0x6097b4)
-          wall = { dist: h1.dist, thickness: gmActive()?.wallbang ? 0 : wallDamageThickness(terrainOfCollider(h1.hit.collider.handle)!.thickness) }; // wallbang: no damage loss
+          wall = { dist: h1.dist, thickness: wallDamageThickness(terrainOfCollider(h1.hit.collider.handle)!.thickness) };
           const from = h1.point.clone().addScaledVector(dir, WALL_STEP);
           const w2 = this.castWorld(from, dir, Math.max(0, MAX_TRACE - h1.dist - WALL_STEP), h1.hit);
           if (w2) {
             h2 = { ...w2, dist: h1.dist + WALL_STEP + w2.dist };
-            h2Stops = gmActive()?.wallbang ? false : secondWallStops(maxDist, h1.dist, w2.dist);
+            h2Stops = secondWallStops(maxDist, h1.dist, w2.dist);
             if (h2Stops) maxDist = h1.dist + w2.dist;
           }
         } else maxDist = h1.dist; // stopped in the wall
@@ -1509,7 +1495,7 @@ export class WeaponSystem {
         for (const c of chars) {
           const dist = travelled + c.dist;
           const p = o.clone().addScaledVector(dir, c.dist);
-          const zone: HitZone = gmActive()?.autoHead ? "head" : c.target.hitzone; // GM auto headshot: any hit on a character counts as a head hit
+          const zone: HitZone = c.target.hitzone;
           // behind the penetrated wall: info.f10 = its thickness (_CalcHitChara 0x60c904)
           const behind = wall !== null && dist > wall.dist;
           const dmg = this.bulletDamage(def, zone, dist, !!c.target.hasHelmet, def.params.damage, behind ? wall!.thickness : 0, helmetRate(c.target));

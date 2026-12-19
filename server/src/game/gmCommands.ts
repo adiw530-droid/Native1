@@ -287,15 +287,27 @@ const COMMANDS: Command[] = [
       const opt = lower(a[0]), val = lower(a[1]);
       switch (opt) {
         case "time": {
+          const TIMES = [3, 3, 3, 5, 7, 5, 10, 15, 20, 25, 30];
           const n = parseInt32(val) * 6;
-          if (n < 0) return `Oops! Map 'index' Isn't Supposed To Be: ${val}. Try an Higher Value.`;
+          const idx = n >> 4;
+          if (n < 0 || idx < 0 || idx >= TIMES.length) return `Oops! Map 'index' Isn't Supposed To Be: ${val}. Valid range yields 0..${TIMES.length - 1}.`;
           const s = r.getSlot(p.slotId);
           if (r.isPreparing() || (s && s.state >= SlotState.READY)) return "Oops! You Can't Change The 'time' While The Room Has Started Game Match.";
           r.killTime = n; r.updateRoomInfo();
-          return `${titleCase(opt)} Changed To ${[3, 3, 3, 5, 7, 5, 10, 15, 20, 25, 30][r.killTime >> 4] % 60} Minutes`; // TIMES[KillTime >> 4] (throws past the table, like C#)
+          return `${titleCase(opt)} Changed To ${TIMES[idx] % 60} Minutes`;
         }
-        case "flags": { const f = parseInt32(val); r.weaponsFlag = f; r.updateRoomInfo(); return `${titleCase(opt)} Changed To ${f}`; }
-        case "killcam": { const n = parseInt32(val); if (n < 0 || n > 255) throw new Error("OverflowException"); r.killCam = n; r.updateRoomInfo(); return `${titleCase(opt)} Changed To ${n}`; }
+        case "flags": {
+          const f = parseInt32(val);
+          if (f < 0 || f > 511) return `Invalid flags value: ${val} (allowed 0..511).`;
+          r.weaponsFlag = f; r.updateRoomInfo();
+          return `${titleCase(opt)} Changed To ${f}`;
+        }
+        case "killcam": {
+          const n = parseInt32(val);
+          if (n < 0 || n > 255) return `Invalid killcam value: ${val} (allowed 0..255).`;
+          r.killCam = n; r.updateRoomInfo();
+          return `${titleCase(opt)} Changed To ${n}`;
+        }
         default: return `Command ${titleCase(opt)} was not founded!`;
       }
     },
@@ -340,7 +352,7 @@ const COMMANDS: Command[] = [
       if (!r) return "Please execute the command in a room";
       if (a.length !== 2) return "Please use correct command usage, :teamcash %team% %cash%";
       const v = tryInt(a[1]);
-      if (v === null) return "Please use correct number as value";
+      if (v === null || v <= 0 || v > 1_000_000) return "Please use a valid cash value (1..1000000)";
       const team = a[0].toLowerCase();
       if (team !== "red" && team !== "blue") return "Please use correct team, 'red' or 'blue'";
       const t = team === "red" ? 0 : 1;
@@ -424,8 +436,10 @@ const COMMANDS: Command[] = [
         case "gift": {
           const t = await find();
           const money = async (col: "gold" | "cash" | "tags") => {
+            const maxVal = col === "gold" ? 10_000_000 : 1_000_000;
+            if (val <= 0 || val > maxVal) return `Invalid ${col} amount (allowed 1..${maxVal}).`;
             if (!t) return `Player with ${who()} doesn't Exist!`;
-            // by delta (a negative gift only takes what the row still holds); t's balance is read back
+            // bounded positive delta only; t's balance is read back from the DB
             if (!(await dao.addMoney(t, col === "gold" ? val : 0, col === "cash" ? val : 0, col === "tags" ? val : 0))) return `${titleCase(o1)} Command wrong or not founded!`;
             send(t, pointCashAck(0, t));
             return `${titleCase(o1)} ${val} Amount Of ${titleCase(o2)} To UID: ${t.playerId} (${t.nickname})`;
@@ -456,12 +470,14 @@ const COMMANDS: Command[] = [
           if (!t || !t.connection) return `Player with ${label} doesn't Exist!`;
           if (by === "uid" ? t.playerId === p.playerId : t.nickname === p.nickname) return `Player by ${label} failed! (Can't Kick Yourself)`;
           if (t.access > p.access) return `Player by ${label} failed! (Can't Kick Higher Access Level Than Yours)`;
+          if (val < 0 || val > 3600) return "Invalid kick delay (allowed 0..3600 seconds).";
           send(t, kickAck());
-          closeAccount(t, (val * 1000) % 1000); // TimeSpan.FromSeconds(n).Milliseconds: the ms component (0 for whole seconds)
+          closeAccount(t, Math.min(val, 60) * 1000);
           return `${titleCase(o1)} Player by ${label} Executed in ${val} Seconds!`;
         }
         case "ban": {
           if (o2 !== "normal" && o2 !== "permanent") break;
+          if (o2 === "normal" && (val < 1 || val > 3650)) return "Invalid ban duration (allowed 1..3650 days).";
           const t = await find();
           if (!t) return `Player with ${who()} doesn't Exist!`;
           if (t.playerId === p.playerId) return `Player by ${who()} failed! (Can't Ban Yourself)`;
@@ -501,6 +517,7 @@ async function executeXtx(o2: string, a: string[], p: Account, quoted: boolean[]
       const t = uid !== null ? await gm.byPid(uid) : await gm.byNick(a[3]);
       if (!t) return `Player with ${uid !== null ? `UID: ${uid}` : `Nickname: ${a[3]}`} doesn't Exist!`;
       if (t.playerId === p.playerId) return "Use 'ci' to give items to yourself.";
+      if (t.access > p.access) return "Xtx failed! (Can't Change Higher Access Level Than Yours)";
       const it = resolveItem(v);
       if (!it) return `Goods/Item not found. '${v}' is neither a valid GoodsId nor ItemId.`;
       await grantWithPopup(t, it);
@@ -529,12 +546,21 @@ export async function serverCommands(p: Account, text: string): Promise<boolean>
       const rest = t.slice(1 + name.length), tk = tokenize(rest);
       args = tk.map((x) => x.value); quoted = tk.map((x) => rest[x.start] === "\"");
     }
+    const sanitizeLog = (raw: string) =>
+      raw
+        .replace(/[\r\n\u0000-\u001f\u007f]+/g, " ")
+        .replace(/(token|password|secret|credential|ticket)\s*[:=]\s*\S+/gi, "$1=[REDACTED]")
+        .slice(0, 200);
     const result = await cmd.execute(args, p, quoted);
     reply(result);
-    log(`Player '${p.nickname}' (UID: ${p.playerId}) Running Command '${text}'`);
+    log(`Player '${p.nickname}' (UID: ${p.playerId}) Running Command '${sanitizeLog(text)}'`);
     return true;
   } catch (e) {
-    log(`command '${text}' by ${p.nickname}: ${(e as Error).message}`);
+    const safeLogText = text
+      .replace(/[\r\n\u0000-\u001f\u007f]+/g, " ")
+      .replace(/(token|password|secret|credential|ticket)\s*[:=]\s*\S+/gi, "$1=[REDACTED]")
+      .slice(0, 200);
+    log(`command '${safeLogText}' by ${p.nickname}: ${(e as Error).message}`);
     reply(getLabel("CommandsExceptionError"));
     return true;
   }

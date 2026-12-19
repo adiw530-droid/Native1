@@ -745,19 +745,28 @@ function killScore(flag: number): number {
   }
 }
 
+const isObserverSlot = (s: { id: number; spectator?: boolean; specGM?: boolean } | null | undefined): boolean =>
+  !!s && (s.id >= 16 || !!s.spectator || !!s.specGM);
+
+const isValidCoord = (n: number): boolean => Number.isFinite(n) && Math.abs(n) <= 5000;
+
 export function handleDeath(c: GameClient, rd: PacketReader): void {
   const k: rp.FragInfo = {
     killingType: rd.readC(), killsCount: rd.readC(), killerIdx: rd.readC(), weapon: rd.readD(), x: rd.readT(), y: rd.readT(), z: rd.readT(),
     flag: rd.readC(), unk: rd.readC(), frags: [], score: 0,
   };
+  const p = c.player, r = roomOf(p);
+  if (!p || !r || r.roundTimer || r.state < RoomState.BATTLE) return;
+  const me = r.getSlot(p.slotId);
+  if (!me) return;
+  if (isObserverSlot(me)) return strike(c, r, me, "DEATH_REQ from observer slot");
+  if (k.killsCount > 18) return strike(c, r, me, `DEATH_REQ killsCount ${k.killsCount} out of bounds`);
   for (let i = 0; i < k.killsCount; i++) {
     k.frags.push({ victim: rd.readC(), weaponClass: rd.readC(), hitspotInfo: rd.readC(), killFlag: rd.readH(), unk: rd.readC(), x: rd.readT(), y: rd.readT(), z: rd.readT(), assist: rd.readC(), unks: rd.readB(4) });
   }
   const suicide = k.frags.some((f) => f.victim === k.killerIdx);
-  const p = c.player, r = roomOf(p);
-  if (!p || !r || r.roundTimer || r.state < RoomState.BATTLE) return;
-  const bot = r.isBotMode(), ks = r.getSlot(k.killerIdx), me = r.getSlot(p.slotId);
-  if (!ks || !me) return;
+  const bot = r.isBotMode(), ks = r.getSlot(k.killerIdx);
+  if (!ks) return;
   if (k.frags.length && k.frags.every((f) => (r.slots[f.victim]?.deathState ?? 0) & DeadEnum.Dead)) return;
   //(the C# only checked the killer slot, and not in AI rooms: `!bot && ...`)
   const bad = deathReqError(r, p, ks, k);
@@ -834,7 +843,7 @@ export function handleTimerSync(c: GameClient, rd: PacketReader): void {
   const p = c.player, r = roomOf(p);
   if (!p || !r) return;
   const s = r.getSlot(p.slotId);
-  if (!s || s.state !== SlotState.BATTLE) return;
+  if (!s || s.state !== SlotState.BATTLE || isObserverSlot(s)) return;
   const bot = r.isBotMode();
   if (!bot) {
     s.latency = latency; s.ping = ping;
@@ -951,6 +960,7 @@ export function handleDevBomb(c: GameClient, rd: PacketReader): void {
   const p = c.player, r = roomOf(p);
   if (!p || !r) return;
   if (!battleGuard.devOps) { const s = r.getSlot(p.slotId); if (s) guardLog(r, s, `5199 dev op ${action} (PB_DEV_OPS off)`); return; }
+  if (action !== 1 && action !== 2) return;
   if (r.roundTimer || r.state !== RoomState.BATTLE || r.roomType !== RoomCondition.Bomb || r.roundEnding) return;
   if (action === 1) {
     if (!r.activeC4) return;
@@ -978,9 +988,21 @@ export function handleBombInstall(c: GameClient, rd: PacketReader): void {
   const slotId = rd.readD(), zone = rd.readC(), flag = rd.readD(), x = rd.readT(), y = rd.readT(), z = rd.readT();
   const p = c.player, r = roomOf(p);
   if (!p || !r || r.roundTimer || r.state !== RoomState.BATTLE || r.activeC4) return;
+  const me = r.getSlot(p.slotId);
+  if (!me || me.state !== SlotState.BATTLE || isObserverSlot(me)) return;
+  if (zone !== 0 && zone !== 1) return strike(c, r, me, `BOMB_INSTALL invalid zone ${zone}`);
+  if (!isValidCoord(x) || !isValidCoord(y) || !isValidCoord(z)) return strike(c, r, me, "BOMB_INSTALL invalid coords");
   const s = r.getSlot(slotId);
   const bot = isBotSeat(r, p, s);
-  if (!bot && (!s || s.state !== SlotState.BATTLE)) return;
+  if (!bot) {
+    if (slotId !== p.slotId || !s || s.state !== SlotState.BATTLE || isObserverSlot(s)) {
+      return strike(c, r, me, `BOMB_INSTALL spoofing slot ${slotId}`);
+    }
+    const attacker = r.isTeamSwap() && r.swapRound ? Team.CT : Team.FR;
+    if (r.roomType !== RoomCondition.Tutorial && s.team !== attacker) {
+      return strike(c, r, me, "BOMB_INSTALL from defending team");
+    }
+  }
   r.sendToPlayers(rp.bombInstallAck(slotId, zone, flag === 0 ? 42 : 0, x, y, z), r.getAllPlayers(SlotState.BATTLE, 0));
   r.activeC4 = true;
   if (r.roomType === RoomCondition.Tutorial) return;
@@ -993,9 +1015,19 @@ export function handleBombUninstall(c: GameClient, rd: PacketReader): void {
   const slotId = rd.readD();
   const p = c.player, r = roomOf(p);
   if (!p || !r || r.roundTimer || r.state !== RoomState.BATTLE || !r.activeC4) return;
+  const me = r.getSlot(p.slotId);
+  if (!me || me.state !== SlotState.BATTLE || isObserverSlot(me)) return;
   const s = r.getSlot(slotId);
   const bot = isBotSeat(r, p, s);
-  if (!bot && (!s || s.state !== SlotState.BATTLE)) return;
+  if (!bot) {
+    if (slotId !== p.slotId || !s || s.state !== SlotState.BATTLE || isObserverSlot(s)) {
+      return strike(c, r, me, `BOMB_UNINSTALL spoofing slot ${slotId}`);
+    }
+    const defender = r.isTeamSwap() && r.swapRound ? Team.FR : Team.CT;
+    if (r.roomType !== RoomCondition.Tutorial && s.team !== defender) {
+      return strike(c, r, me, "BOMB_UNINSTALL from attacking team");
+    }
+  }
   r.sendToPlayers(rp.bombUninstallAck(slotId), r.getAllPlayers(SlotState.BATTLE, 0));
   if (r.roomType === RoomCondition.Tutorial) { r.stopBomb(); return; }
   if (s && !bot) { s.objects++; r.actors.add(s.playerId); pg.completeMission(r, s, pg.MT.C4_DEFUSE, 0); }

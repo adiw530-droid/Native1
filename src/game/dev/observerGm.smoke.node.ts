@@ -24,7 +24,7 @@ check("nick size: GM 12, normal 11, step 1 within 6..18 (0x7445c0)", NICK_SIZE.g
 let sz: number = NICK_SIZE.gm;
 for (let i = 0; i < 20; i++) sz = nickSizeStep(sz, 1);
 check("20 x = stops at 18", sz === 18);
-check("GM nick text \"%s -%dHP\" (0x826240), HP truncated", gmNickText("Leo", 87.9) === "Leo -87HP" && gmNickText("x", 100) === "x -100HP");
+check("GM nick text omits HP leak over walls", gmNickText("Leo", 87.9) === "Leo" && gmNickText("x", 100) === "x");
 const c0 = idBadgeCell(0), c1 = idBadgeCell(1), c15 = idBadgeCell(15);
 check("seat badge: even red column u 5, odd blue u 35, row seat >> 1 (CreateHUD 0x748551)",
   c0?.x === 5 && c0.y === 5 && c1?.x === 35 && c1.y === 5 && c15?.x === 35 && c15.y === 5 + 27 * 7 && idBadgeCell(14)?.x === 5);

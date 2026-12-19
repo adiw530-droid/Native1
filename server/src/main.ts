@@ -9,11 +9,12 @@ import { startAuthServer, accept as acceptAuth } from "./auth/authServer.ts";
 import { startGameServers, acceptGame } from "./game/gameServer.ts";
 import { startWebServer, ensureAccountSchema, type Acceptors } from "./web/webServer.ts";
 import { pool, ensureServerNodeSchema } from "./db.ts";
-import { config } from "./config.ts";
+import { config, assertProductionConfig } from "./config.ts";
 import { loadStaticData } from "./shared/data.ts";
 import { loadShop } from "./shared/shop.ts";
 import { startBugRetention } from "./game/bugReports.ts";
 
+assertProductionConfig();
 await loadStaticData();
 await loadShop();
 // system_servers.gateway is read by every server list below: add the column before the first SELECT (idempotent).

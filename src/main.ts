@@ -4,6 +4,7 @@ import { lockPointer } from "./lockPointer.ts";
 import { Game, type GameDeps } from "./game/game";
 import { Input } from "./game/input";
 import { createVirtualControls } from "./game/createVirtualControls";
+import { setActiveGameHandle } from "./game/virtual-keymapping";
 import { buildTestLevel } from "./testLevel";
 import { buildRealLevel } from "./realLevel";
 import { setCompressedTextureSupport } from "./render/compressedTex";
@@ -415,19 +416,7 @@ export async function startGame(opts: StartGameOptions = {}): Promise<GameHandle
     console.warn("[warmup]", e);
   });
 
-  let debugVisible = false;
-
-  window.addEventListener(
-    "keydown",
-    (e) => {
-      if (e.code === "F4") {
-        e.preventDefault();
-        debugVisible = !debugVisible;
-        debugGroup.visible = debugVisible;
-      }
-    },
-    { signal }
-  );
+  void debugGroup;
 
   document.body.addEventListener(
     "click",
@@ -494,8 +483,7 @@ export async function startGame(opts: StartGameOptions = {}): Promise<GameHandle
     perfTick(t1 - t0, t2 - t1, t3 - t2);
   }
 
-  (window as unknown as { __pb?: Game }).__pb = game;
-  (window as unknown as { __pbR?: THREE.WebGLRenderer }).__pbR = renderer;
+  setActiveGameHandle(game);
 
   animate();
 
@@ -517,22 +505,12 @@ export async function startGame(opts: StartGameOptions = {}): Promise<GameHandle
   }, 250);
 
   let stopped = false;
-  let successor: GameHandle | null = null;
-
-  const w = window as unknown as {
-    __pb?: Game;
-    __pbRestart?: (map?: MapId) => Promise<unknown>;
-    __pbMem?: () => unknown;
-  };
 
   const handle: GameHandle = {
     game,
 
     stop() {
-      if (stopped) {
-        successor?.stop();
-        return;
-      }
+      if (stopped) return;
 
       stopped = true;
 
@@ -545,6 +523,7 @@ export async function startGame(opts: StartGameOptions = {}): Promise<GameHandle
       ac.abort();
 
       // Destroy touchscreen controls and release all virtual input.
+      setActiveGameHandle(null);
       virtualControls?.destroy();
 
       // Remove physical and virtual Input listeners/state.
@@ -560,52 +539,8 @@ export async function startGame(opts: StartGameOptions = {}): Promise<GameHandle
       world.free();
 
       blocker.classList.add("hidden");
-
-      if (w.__pb === game) delete w.__pb;
-      if (w.__pbRestart === restart) delete w.__pbRestart;
     }
   };
-
-  const restart = async (map?: MapId) => {
-    if (opts.net) {
-      throw new Error("__pbRestart: local match only");
-    }
-
-    const t0 = performance.now();
-    const before = memSnap(renderer);
-
-    handle.stop();
-
-    const next = await startGame({
-      ...opts,
-      map: map ?? opts.map ?? CurrentMap
-    });
-
-    successor = next;
-
-    const nr = (window as unknown as {
-      __pbR: THREE.WebGLRenderer
-    }).__pbR;
-
-    return {
-      ms: Math.round(performance.now() - t0),
-      sameRenderer: nr === renderer,
-      before,
-      after: memSnap(nr),
-      level: { ...levelCacheStats },
-      renderer: { ...rendererStats }
-    };
-  };
-
-  if (PERF || import.meta.env.DEV) {
-    w.__pbRestart = restart;
-
-    w.__pbMem = () => ({
-      ...memSnap(renderer),
-      level: { ...levelCacheStats },
-      renderer: { ...rendererStats }
-    });
-  }
 
   return handle;
 }

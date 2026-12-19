@@ -72,8 +72,8 @@ export function nickSizeStep(cur: number, d: number): number {
   return Math.max(NICK_SIZE.min, Math.min(NICK_SIZE.max, cur + d));
 }
 
-/** GM nick text, ShowCharacterNick 0x826240 (Cross nick tags CHud 0x745240): "%s -%dHP" (nick, HP truncated) */
-export const gmNickText = (name: string, hp: number) => `${name} -${Math.trunc(hp)}HP`;
+/** Observer nick text: display only the player name without leaking exact HP over walls. */
+export const gmNickText = (name: string, _hp?: number) => name;
 
 /**
  * F9 seat badge (CHud+0x3f4 sprite, Gui/Ingame/hud4.i3i of PBCross -> public/assets/ui/cross-hud/hud/HUD4.png, CreateHUD 0x748551): 24x24 cell of the

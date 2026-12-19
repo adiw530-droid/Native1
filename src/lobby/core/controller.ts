@@ -32,7 +32,6 @@ import { loadWeaponSupport } from "../state/weaponSupport.ts";
 import { loadCharaSupport } from "../state/charaSupport.ts";
 import { loadCharaStats } from "../state/charaStats.ts";
 import { equipSlotOf } from "../state/itemInfo.ts";
-import { GM_KEY, GmPanel } from "../../game/gmPanel.ts";
 import { priceIn } from "../state/ShopStore.ts";
 import { iconOf, loadIconIndex } from "../screens/icons.ts";
 import { setPreviewEquip } from "../screens/preview3d.ts";
@@ -383,24 +382,8 @@ export class Lobby2017 {
     chat.nickOfSlot = (slot) => this.roomScreen?.room?.slots[slot]?.nick ?? "";
     chat.nickColorOfSlot = (slot) => this.roomScreen?.room?.slots[slot]?.nickColor ?? 0;
     chat.attach(game.conn);
-    this.offs.push(chat.onLine((l) => this.onChatLine(l)), chat.onBugPopup(() => this.openBug()), chat.onGm(() => this.mountGm()), () => chat.detach());
+    this.offs.push(chat.onLine((l) => this.onChatLine(l)), chat.onBugPopup(() => this.openBug()), () => chat.detach());
   }
-
-  /** GM account (the server's GM_MARK line): GM_KEY (F8) opens / closes the GM panel (game/gmPanel.ts) [RECRIADO] */
-  private mountGm(): void {
-    if (this.disposed || this.gmMounted) return;
-    this.gmMounted = true;
-    const panel = new GmPanel({
-      host: document.body, input: null,
-      roster: () => (this.roomScreen?.room?.slots ?? []).filter((x) => x.nick).map((x) => ({ slot: x.slot, nick: x.nick, rank: x.rank })),
-      send: (t) => chat.send(ChatType.ALL, t), onLine: (cb) => chat.onLine(cb),
-      stealth: { get: () => chat.gmStealth, set: (v) => { chat.gmStealth = v; this.draw(); } },
-    });
-    const key = (e: KeyboardEvent) => { if (e.code === GM_KEY) { e.preventDefault(); e.stopPropagation(); if (panel.isOpen) panel.close(); else panel.open(); } };
-    window.addEventListener("keydown", key, true);
-    this.offs.push(() => { window.removeEventListener("keydown", key, true); panel.dispose(); this.gmMounted = false; });
-  }
-  private gmMounted = false;
 
 
   private onChatLine(l: ChatLine): void {

@@ -144,6 +144,12 @@ export class WebSignaling implements HostSignaling, GuestSignaling {
   candidate(sid: string, c: RTCIceCandidateInit): void { this.send({ t: "ice", sid, c }); }
   bye(sid: string): void { this.send({ t: "bye", sid }); }
   /** host role: a piece of the match snapshot for the next leader (`to` = its slot) */
-  handoff(to: number, f: HandoffFrame): void { this.send({ t: "handoff", to, x: f.x, i: f.i, n: f.n, blob: f.blob }); }
+  handoff(to: number, f: HandoffFrame): void {
+    this.send({
+      t: "handoff", to, x: f.x, i: f.i, n: f.n, blob: f.blob,
+      ...(f.epoch !== undefined ? { epoch: f.epoch } : {}),
+      ...(f.expiresAt !== undefined ? { expiresAt: f.expiresAt } : {}),
+    });
+  }
   close(): void { try { this.ws.close(1000, "done"); } catch { /* ignore */ } }
 }

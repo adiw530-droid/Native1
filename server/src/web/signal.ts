@@ -23,7 +23,8 @@
 // Env: SIGNAL_STUN_URLS (default stun:stun.l.google.com:19302, "none" = no STUN), TURN_URLS, TURN_USERNAME, TURN_CREDENTIAL
 // (static TURN), CF_TURN_KEY_ID + CF_TURN_API_TOKEN (Cloudflare Realtime TURN: short-lived credentials, see cfTurn).
 import type { WebSocket, RawData } from "ws";
-import { readSignalTicket } from "./signalTicket.ts";
+import { isProductionEnv } from "../config.ts";
+import { consumeTicketJti, isTicketJtiConsumed, readSignalTicketClaims } from "./signalTicket.ts";
 
 const env = (k: string, d = "") => process.env[k] ?? d;
 const list = (v: string) => v.split(",").map((x) => x.trim()).filter(Boolean);
@@ -126,8 +127,21 @@ const AUTH_MS = 5000;
 const GUEST_IDLE_MS = 120000;
 const SWEEP_MS = 15000;
 
-interface Peer { ws: WebSocket; role: "host" | "guest"; slot: number; playerId: bigint; tokens: number; last: number }
-interface Room { host: Peer | null; guests: Map<number, Peer>; sids: Map<string, number>; reserved: { slot: number; until: number } | null }
+const MAX_HANDOFF_TTL_MS = 60_000;
+const TICKET_REPLACE_WINDOW_MS = 30_000;
+const TICKET_REPLACE_MAX = 5;
+
+interface TicketOwner { playerId: bigint; slot: number; role: "host" | "guest"; windowStart: number; replaces: number }
+interface Peer { ws: WebSocket; role: "host" | "guest"; slot: number; playerId: bigint; jti: string; exp: number; tokens: number; last: number }
+interface Room {
+  host: Peer | null;
+  guests: Map<number, Peer>;
+  sids: Map<string, number>;
+  reserved: { slot: number; until: number } | null;
+  ticketOwners: Map<string, TicketOwner>;
+  lastHandoffEpoch: number;
+  lastHandoffXid: string;
+}
 
 const rooms = new Map<string, Room>();
 const blocked = new Map<string, number>(); // `${key}/${slot}` -> until (ms)
@@ -169,20 +183,46 @@ export function handleSignal(ws: WebSocket, url: URL, log: (msg: string) => void
     clearTimeout(timer);
     let m: { t?: unknown; ticket?: unknown } | null = null;
     try { m = isBinary ? null : JSON.parse(String(data)); } catch { /* refused below */ }
-    const t = m?.t === "auth" ? readSignalTicket(m.ticket) : null;
-    if (!t || t.key !== key || t.slot !== slot) { ws.close(4005, "BAD_TICKET"); return; }
-    join(ws, key, role, slot, t.playerId, log);
+    const t = m?.t === "auth" ? readSignalTicketClaims(m.ticket) : null;
+    if (!t || t.key !== key || t.slot !== slot || isTicketJtiConsumed(t.jti)) { ws.close(4005, "BAD_TICKET"); return; }
+    join(ws, key, role, slot, t.playerId, t.jti, t.exp, log);
   });
 }
 
 /** The authenticated part of handleSignal: the account `playerId` holds a ticket for `key` / `slot`. */
-function join(ws: WebSocket, key: string, role: "host" | "guest", slot: number, playerId: bigint, log: (msg: string) => void): void {
+function join(ws: WebSocket, key: string, role: "host" | "guest", slot: number, playerId: bigint, jti: string, exp: number, log: (msg: string) => void): void {
   if (isBlocked(key, slot)) { ws.close(4003, "KICKED"); return; }
   if (signalGate.allow && !signalGate.allow(key, role, slot, playerId)) { ws.close(4004, "NOT_IN_MATCH"); return; }
   let room = rooms.get(key);
-  if (!room) rooms.set(key, (room = { host: null, guests: new Map(), sids: new Map(), reserved: null }));
+  if (!room) rooms.set(key, (room = { host: null, guests: new Map(), sids: new Map(), reserved: null, ticketOwners: new Map(), lastHandoffEpoch: 0, lastHandoffXid: "" }));
   const r = room;
-  const me: Peer = { ws, role, slot, playerId, tokens: BURST, last: Date.now() };
+  const now = Date.now();
+  const existingOwner = r.ticketOwners.get(jti);
+  if (existingOwner) {
+    if (existingOwner.playerId !== playerId || existingOwner.slot !== slot || existingOwner.role !== role) {
+      ws.close(4005, "TICKET_MISMATCH");
+      return;
+    }
+    if (now - existingOwner.windowStart > TICKET_REPLACE_WINDOW_MS) {
+      existingOwner.windowStart = now;
+      existingOwner.replaces = 0;
+    }
+    if (++existingOwner.replaces > TICKET_REPLACE_MAX) {
+      consumeTicketJti(jti, exp);
+      const activeGuest = r.guests.get(slot);
+      if (activeGuest?.jti === jti) activeGuest.ws.close(4005, "TICKET_REPLAY_LIMIT");
+      if (r.host?.jti === jti) {
+        const oldHost = r.host;
+        r.host = null;
+        r.sids.clear();
+        for (const g of r.guests.values()) send(g, { t: "host", online: false });
+        oldHost.ws.close(4005, "TICKET_REPLAY_LIMIT");
+      }
+      ws.close(4005, "TICKET_REPLAY_LIMIT");
+      return;
+    }
+  }
+  const me: Peer = { ws, role, slot, playerId, jti, exp, tokens: BURST, last: now };
 
   if (role === "host") {
     const res = reservedFor(r);
@@ -210,11 +250,13 @@ function join(ws: WebSocket, key: string, role: "host" | "guest", slot: number, 
     }
     r.guests.set(slot, me);
   }
+  if (!existingOwner) r.ticketOwners.set(jti, { playerId, slot, role, windowStart: now, replaces: 0 });
   log(`signal ${key} ${role} slot ${slot} join`);
   // the client queues its own messages until; a "host" notice sent while the TURN credential is fetched is fine
   void iceServers(log).then((ice) => send(me, { t: "ready", role, ice, hostOnline: !!r.host }));
 
   ws.on("message", (data: RawData, isBinary: boolean) => {
+    if (isTicketJtiConsumed(me.jti)) { ws.close(4003, "KICKED"); return; }
     const now = Date.now();
     me.tokens = Math.min(BURST, me.tokens + ((now - me.last) / 1000) * RATE);
     me.last = now;
@@ -226,25 +268,53 @@ function join(ws: WebSocket, key: string, role: "host" | "guest", slot: number, 
     // host handoff: the host (also one detached by handoffHost, still inside its grace) hands a snapshot chunk to
     // the guest socket of slot `to`; no sid, nothing else is relayed
     if (m.t === "handoff" && role === "host") {
-      const f = m as { to?: unknown; x?: unknown; i?: unknown; n?: unknown; blob?: unknown };
-      const g = typeof f.to === "number" && Number.isInteger(f.to) ? r.guests.get(f.to) : undefined;
-      if (g && typeof f.x === "string" && f.x.length <= 64 && Number.isInteger(f.i) && Number.isInteger(f.n) && typeof f.blob === "string" && f.blob.length <= 16000) {
-        send(g, { t: "handoff", from: slot, x: f.x, i: f.i, n: f.n, blob: f.blob });
+      const f = m as { to?: unknown; x?: unknown; i?: unknown; n?: unknown; blob?: unknown; epoch?: unknown; expiresAt?: unknown };
+      const allowLegacy = process.env.PB_ALLOW_LEGACY_HANDOFF === "1" && !isProductionEnv();
+      const toValid = typeof f.to === "number" && Number.isInteger(f.to) && f.to >= 0 && f.to <= 17;
+      const g = toValid ? r.guests.get(f.to as number) : undefined;
+      const xValid = typeof f.x === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(f.x);
+      const nValid = typeof f.n === "number" && Number.isInteger(f.n) && f.n >= 1 && f.n <= 16;
+      const iValid = nValid && typeof f.i === "number" && Number.isInteger(f.i) && f.i >= 0 && f.i < (f.n as number);
+      const blobValid = typeof f.blob === "string" && f.blob.length > 0 && f.blob.length <= 16000 && /^[A-Za-z0-9+/=]+$/.test(f.blob);
+      const epochValid = allowLegacy
+        ? f.epoch === undefined || (typeof f.epoch === "number" && Number.isSafeInteger(f.epoch) && f.epoch >= 1)
+        : typeof f.epoch === "number" && Number.isSafeInteger(f.epoch) && f.epoch >= 1;
+      const expValid = allowLegacy
+        ? f.expiresAt === undefined || (typeof f.expiresAt === "number" && Number.isFinite(f.expiresAt) && f.expiresAt >= now && f.expiresAt <= now + MAX_HANDOFF_TTL_MS)
+        : typeof f.expiresAt === "number" && Number.isFinite(f.expiresAt) && f.expiresAt >= now && f.expiresAt <= now + MAX_HANDOFF_TTL_MS;
+      const epochMonotonic = f.epoch === undefined
+        ? allowLegacy
+        : (f.epoch as number) > r.lastHandoffEpoch || ((f.epoch as number) === r.lastHandoffEpoch && f.x === r.lastHandoffXid);
+      if (g && xValid && nValid && iValid && blobValid && epochValid && expValid && epochMonotonic) {
+        if (typeof f.epoch === "number") {
+          r.lastHandoffEpoch = f.epoch;
+          r.lastHandoffXid = f.x as string;
+        }
+        const out: Record<string, unknown> = { t: "handoff", from: slot, x: f.x, i: f.i, n: f.n, blob: f.blob };
+        if (f.epoch !== undefined) out.epoch = f.epoch;
+        if (f.expiresAt !== undefined) out.expiresAt = f.expiresAt;
+        send(g, out);
+      } else if (!xValid || !nValid || !iValid || !blobValid || !epochValid || !expValid || !toValid || !epochMonotonic) {
+        send(me, { t: "error", err: "BAD_HANDOFF" });
       }
       return;
     }
     const sid = typeof m.sid === "string" && SID_RE.test(m.sid) ? m.sid : null;
     if (!sid) { send(me, { t: "error", err: "BAD_SID" }); return; }
+    const validIce = (c: unknown): boolean => c === null || (typeof c === "object" && !Array.isArray(c));
     if (role === "guest") {
       if (!r.host) { send(me, { t: "error", err: "NO_HOST", sid }); return; }
       const owner = r.sids.get(sid);
       if (m.t === "offer") {
-        if (owner !== undefined || typeof m.sdp !== "string") { send(me, { t: "error", err: "BAD_OFFER", sid }); return; }
+        if (owner !== undefined || typeof m.sdp !== "string" || m.sdp.length === 0 || m.sdp.length > 16000) { send(me, { t: "error", err: "BAD_OFFER", sid }); return; }
         if ([...r.sids.values()].filter((s) => s === slot).length >= MAX_SIDS_PER_GUEST) { send(me, { t: "error", err: "TOO_MANY_ATTEMPTS", sid }); return; }
         r.sids.set(sid, slot);
         send(r.host, { t: "offer", sid, sdp: m.sdp, slot });
       } else if (owner !== slot) send(me, { t: "error", err: "BAD_SID", sid });
-      else if (m.t === "ice") send(r.host, { t: "ice", sid, c: m.c });
+      else if (m.t === "ice") {
+        if (!validIce(m.c)) { send(me, { t: "error", err: "BAD_ICE", sid }); return; }
+        send(r.host, { t: "ice", sid, c: m.c });
+      }
       else if (m.t === "bye") { r.sids.delete(sid); send(r.host, { t: "bye", sid }); }
       else send(me, { t: "error", err: "BAD_KIND", sid });
     } else {
@@ -255,8 +325,11 @@ function join(ws: WebSocket, key: string, role: "host" | "guest", slot: number, 
         if (m.t !== "ice") send(me, { t: "error", err: "BAD_SID", sid });
         return;
       }
-      if (m.t === "answer" && typeof m.sdp === "string") send(guest, { t: "answer", sid, sdp: m.sdp });
-      else if (m.t === "ice") send(guest, { t: "ice", sid, c: m.c });
+      if (m.t === "answer" && typeof m.sdp === "string" && m.sdp.length > 0 && m.sdp.length <= 16000) send(guest, { t: "answer", sid, sdp: m.sdp });
+      else if (m.t === "ice") {
+        if (!validIce(m.c)) { send(me, { t: "error", err: "BAD_ICE", sid }); return; }
+        send(guest, { t: "ice", sid, c: m.c });
+      }
       else if (m.t === "bye") { r.sids.delete(sid); send(guest, { t: "bye", sid }); }
       else send(me, { t: "error", err: "BAD_KIND", sid });
     }
@@ -298,8 +371,8 @@ export function kickSlot(key: string, slot: number): void {
   for (const [sid, s] of [...r.sids]) if (s === slot) { r.sids.delete(sid); send(r.host, { t: "bye", sid, slot }); }
   send(r.host, { t: "kick", slot });
   const g = r.guests.get(slot);
-  if (g) g.ws.close(4003, "KICKED");
-  if (r.host?.slot === slot) { const h = r.host; r.host = null; r.sids.clear(); for (const x of r.guests.values()) send(x, { t: "host", online: false }); h.ws.close(4003, "KICKED"); }
+  if (g) { consumeTicketJti(g.jti, g.exp); g.ws.close(4003, "KICKED"); }
+  if (r.host?.slot === slot) { const h = r.host; r.host = null; r.sids.clear(); consumeTicketJti(h.jti, h.exp); for (const x of r.guests.values()) send(x, { t: "host", online: false }); h.ws.close(4003, "KICKED"); }
 }
 
 /** Server.Game gave the leadership (= the P2P host) to <slot>: one host per room, switched in this one call. */

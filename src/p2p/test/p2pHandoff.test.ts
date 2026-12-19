@@ -68,12 +68,19 @@ function startRelay(): { close(): void; drop: { handoff: boolean }; relayed: num
     client.on("close", () => { if (guests.get(`${room}:${slot}`) === client) guests.delete(`${room}:${slot}`); up.close(); });
     client.on("message", (d: Buffer) => {
       const s = d.toString();
-      let m: { t?: string; to?: number; x?: string; i?: number; n?: number; blob?: string } = {};
+      let m: { t?: string; to?: number; x?: string; i?: number; n?: number; blob?: string; epoch?: unknown; expiresAt?: unknown } = {};
       try { m = JSON.parse(s); } catch { /* the real server answers BAD_JSON */ }
       if (m.t === "handoff") {
         if (role !== "host" || state.drop.handoff) return;
         const g = guests.get(`${room}:${m.to}`);
-        if (g?.readyState === 1) { state.relayed.push(m.i ?? -1); g.send(JSON.stringify({ t: "handoff", x: m.x, i: m.i, n: m.n, blob: m.blob, from: slot })); }
+        if (g?.readyState === 1) {
+          state.relayed.push(m.i ?? -1);
+          g.send(JSON.stringify({
+            t: "handoff", x: m.x, i: m.i, n: m.n, blob: m.blob, from: slot,
+            ...(m.epoch !== undefined ? { epoch: m.epoch } : {}),
+            ...(m.expiresAt !== undefined ? { expiresAt: m.expiresAt } : {}),
+          }));
+        }
         return;
       }
       if (up.readyState === 1) up.send(s); else pending.push(s);
@@ -108,7 +115,7 @@ async function transferTests(): Promise<void> {
   const big = JSON.parse(readFileSync(resolve(root, "src/host/data/matchData.json"), "utf8")) as { maps: Record<string, unknown> };
   // an incompressible-ish payload bigger than one frame: forces chunking
   const noise = Array.from({ length: 30000 }, (_, i) => ((i * 2654435761) >>> 0).toString(36));
-  const env: HandoffEnvelope = { v: HANDOFF_VERSION, from: 3, core: { v: 1, now: 5, rooms: [], assists: [], pendingRespawn: [], noise, maps: Object.keys(big.maps).length } as unknown as MatchSnapshot, bridge: { spawned: [0, 2] } };
+  const env: HandoffEnvelope = { v: HANDOFF_VERSION, from: 3, hostEpoch: 1, expiresAt: Date.now() + 10_000, core: { v: 1, now: 5, rooms: [], assists: [], pendingRespawn: [], noise, maps: Object.keys(big.maps).length } as unknown as MatchSnapshot, bridge: { spawned: [0, 2] } };
   const frames = await encodeHandoff(env);
   check("encode: gzip + base64 cut in frames under the /signal limit", frames.length > 1 && frames.every((f) => f.blob.length <= HANDOFF_CHUNK && f.n === frames.length && f.x === frames[0].x), `${frames.length} frames, ${frames.reduce((n, f) => n + f.blob.length, 0)} chars`);
   const asm = new HandoffAssembler();
@@ -129,7 +136,7 @@ async function transferTests(): Promise<void> {
   const bad = await new Promise<HandoffEnvelope | null>((res) => {
     const r2: { onHandoff: ((f: HandoffIn) => void) | null } = { onHandoff: null };
     void receiveHandoff(r2, 1500).then(res);
-    r2.onHandoff!({ x: "abcdefgh12", i: 0, n: 1, blob: "bm90IGd6aXA=" }); // "not gzip"
+    r2.onHandoff!({ x: "abcdefgh12", i: 0, n: 1, blob: "bm90IGd6aXA=", epoch: 1, expiresAt: Date.now() + 10_000 }); // "not gzip"
   });
   check("receiveHandoff: a corrupt blob is refused (null: fresh core)", bad === null);
   const wrongVersion = await encodeHandoff({ ...env, v: 99 });
@@ -188,7 +195,7 @@ async function scenario(name: string, uid: number, data: MatchData, relay: Retur
   const after = await lives(B);
   const restored = B.p2p!.host!.local.restored;
   if (handoff) {
-    check(`[${name}] B's core was restored from the snapshot (not fresh)`, !!restored && log.some((l) => /^handoff from slot 0: 1 room/.test(l)) && log.some((l) => l.includes("handoff to slot 1 sent")), JSON.stringify(restored));
+    check(`[${name}] B's core was restored from the snapshot (not fresh)`, !!restored && log.some((l) => /^handoff from slot 0 \(epoch \d+\): 1 room/.test(l)) && log.some((l) => /handoff to slot 1 \(epoch \d+\) sent/.test(l)), JSON.stringify(restored));
     check(`[${name}] hp survived the change: B 70, A 80, C 100`, after[1] === 70 && after[0] === 80 && after[2] === 100, JSON.stringify(after));
     check(`[${name}] no fallback wait: B hosted ${tHost} ms after the change`, tHost < 4000, `${tHost} ms`);
     hit(C, 1, 30);

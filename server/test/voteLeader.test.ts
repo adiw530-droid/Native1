@@ -158,8 +158,9 @@ test("signal: handoffHost detaches the old host at once (socket kept a grace) an
   assert.deepEqual(guest.sent.at(-1), { t: "host", online: false });
   // the detached host still relays its handoff snapshot to the new leader's guest socket, and only to it
   const other = join(key, "guest", 3);
-  oldHost.emit("message", JSON.stringify({ t: "handoff", to: 2, x: "abc", i: 0, n: 1, blob: "AAAA" }), false);
-  assert.deepEqual(guest.sent.at(-1), { t: "handoff", from: 0, x: "abc", i: 0, n: 1, blob: "AAAA" });
+  const handoffExp = Date.now() + 10_000;
+  oldHost.emit("message", JSON.stringify({ t: "handoff", to: 2, x: "abcdefgh", i: 0, n: 1, blob: "AAAA", epoch: 1, expiresAt: handoffExp }), false);
+  assert.deepEqual(guest.sent.at(-1), { t: "handoff", from: 0, x: "abcdefgh", i: 0, n: 1, blob: "AAAA", epoch: 1, expiresAt: handoffExp });
   assert.equal(other.sent.some((m) => m.t === "handoff"), false);
   other.close();
   const again = join(key, "host", 0); // the old host tries to take the role back

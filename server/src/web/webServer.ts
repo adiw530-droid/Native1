@@ -7,8 +7,9 @@
 //   POST /api/register, POST /api/login             -> account HTTP API (bcrypt + Postgres, ./accounts)
 import http from "node:http";
 import type net from "node:net";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { WebSocketServer } from "ws";
-import { config } from "../config.ts";
+import { config, isProductionEnv } from "../config.ts";
 import { pool, systemServers, systemChannels, onlineCounts } from "../db.ts";
 import { handleSignal, signalStats, warmTurn } from "./signal.ts";
 import { credentialsSchema } from "./accounts/validation.ts";
@@ -36,10 +37,18 @@ export async function ensureAccountSchema(): Promise<void> {
   `);
 }
 
-// CORS stays restricted for browser callers not served from vite (port 8000/8001), plus the exact PB_WEB_ORIGINS (prod).
-const API_ALLOWED_ORIGIN_RE = /^https?:\/\/[^/]+:800[01]$/;
-export const isAllowedOrigin = (origin: string, extra: readonly string[] = config.webOrigins): boolean =>
-  API_ALLOWED_ORIGIN_RE.test(origin) || extra.includes(origin);
+// Dev callers from loopback or private RFC1918 LAN on Vite ports 8000/8001 are allowed ONLY outside production when PB_WEB_ORIGINS is empty.
+// In production, empty PB_WEB_ORIGINS fails closed (returns false); configured PB_WEB_ORIGINS requires exact match.
+const DEV_LOCAL_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}):800[01]$/;
+export const isAllowedOrigin = (
+  origin: string,
+  extra: readonly string[] = config.webOrigins,
+  prod = isProductionEnv(),
+): boolean => {
+  if (extra.length > 0) return extra.includes(origin);
+  if (prod) return false;
+  return DEV_LOCAL_ORIGIN_RE.test(origin);
+};
 
 /** Client IP: the socket peer, or with PB_TRUST_PROXY the last X-Forwarded-For entry (the hop Cloud Run itself saw;
  * earlier entries are whatever the caller sent). Feeds the per-IP cap, the /api rate limit and the Auth throttle. */
@@ -86,10 +95,10 @@ function isTrustedNode(req: http.IncomingMessage): boolean {
   const secret = config.ticketSecret;
   if (secret) {
     const got = req.headers["x-pb-node"];
-    if (typeof got !== "string" || got.length > 256 || got.length !== secret.length) return false;
-    let diff = 0;
-    for (let i = 0; i < got.length; i++) diff |= got.charCodeAt(i) ^ secret.charCodeAt(i);
-    return diff === 0;
+    if (typeof got !== "string" || got.length === 0 || got.length > 256) return false;
+    const hGot = createHash("sha256").update(got, "utf8").digest();
+    const hSecret = createHash("sha256").update(secret, "utf8").digest();
+    return timingSafeEqual(hGot, hSecret);
   }
   const ip = clientIp(req);
   return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
@@ -188,8 +197,8 @@ export async function startWebServer(acceptors: Acceptors, host = config.webHost
   const httpServer = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://x");
     if (url.pathname === "/health") {
-      res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
-      res.end(JSON.stringify({ ok: true, targets: Object.keys(acceptors), live, signal: signalStats() }));
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
     if (url.pathname.startsWith("/api/")) {
@@ -212,9 +221,9 @@ export async function startWebServer(acceptors: Acceptors, host = config.webHost
     const ip = clientIp(req);
     const known = url.pathname === "/signal" || (url.pathname === "/tcp" && acceptors[target]);
     if (!known) { refuse(); return; }
-    // with PB_WEB_ORIGINS set (prod) a page of any other site is refused; no Origin header = not a browser (tools, tests)
+    // Reject cross-origin browser WebSocket upgrades not in the allowlist; no Origin header = non-browser client (native/CLI/tests)
     const origin = req.headers.origin;
-    if (config.webOrigins.length && origin && !isAllowedOrigin(origin)) { log(`ws origin refused: ${origin}`); refuse("403 Forbidden"); return; }
+    if (origin && !isAllowedOrigin(origin)) { log(`ws origin refused: ${origin}`); refuse("403 Forbidden"); return; }
     if (!ipCap.acquire(ip)) { log(`too many connections from ${ip}`); refuse("429 Too Many Requests"); return; }
     socket.once("close", () => ipCap.release(ip));
     if (url.pathname === "/signal") {

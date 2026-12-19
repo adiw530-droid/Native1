@@ -8,7 +8,6 @@ import { LobbyScreen, respawnEquipFor, type LobbyScreenOptions } from "./ui/lobb
 import { aiSkill } from "./lobby/core/controller.ts";
 import { showAccountScreen } from "./ui/accountScreen.ts";
 import { installFullscreen } from "./ui/fullscreen.ts";
-import { openDevLauncher, resetDevParams, takeDevSaved } from "./ui/devLauncher.ts";
 import { hideBattleLoading, setBattlePlayers, type BattleLoadingPlayer, type BattleLoadingStatus } from "./game/battleLoading.ts";
 import { loadMapIndex, mapFromRoomMapId, type MapId } from "./config.ts";
 import type { PbBattleNet } from "./net/battle.ts";
@@ -109,7 +108,6 @@ function playLocal(screen?: LobbyScreenLike, map?: MapId, allWeapons?: boolean, 
     handle?.stop();
     handle = null;
     busy = false;
-    resetDevParams(takeDevSaved()); // the test params (F2 launcher or typed in the URL) end with the match
     screen?.show();
   };
   void loadMapIndex()
@@ -344,9 +342,6 @@ const params = new URLSearchParams(location.search);
 // ?play=fist = the same local match with the Clube da Luta loadout (bare fist 323001 only)
 if (isNativeAndroidShell()) {
   startNativeAndroidSession((session, nativeHooks) => openLobby(session, nativeHooks), fatal);
-} else if (params.has("playtest") || params.has("play") || location.hash === "#play") {
-  const all = params.get("playtest") === "all" || params.get("play") === "all";
-  playLocal(undefined, undefined, all, undefined, all, params.get("play") === "fist");
 } else if (params.has("manual")) {
   // token form (no account-api session): the simple table lobby (the 2017 flow needs a session)
   openLobby();
@@ -359,13 +354,6 @@ function openLobby(session?: LobbyScreenOptions["session"], nativeHooks?: Native
   // ?lobby= in the URL wins; without it, Configuração > Interface (settings.lobbyUi, read once per load)
   const variant = nativeHooks ? "cross" : (params.get("lobby") ?? getSettings().lobbyUi);
   let screen: LobbyScreenLike;
-  // F2 in the lobby: offline test launcher (ui/devLauncher.ts)
-  window.addEventListener("keydown", (e) => {
-    if (e.code !== "F2" || busy) return;
-    e.preventDefault();
-    if (document.getElementById("pbdevl")) document.getElementById("pbdevl")!.remove();
-    else void loadMapIndex().then(() => openDevLauncher((map) => playLocal(screen, map)));
-  });
   const onBattle = (net: PbBattleNet, room: RoomClient) => playBattle(screen, net, room);
   setBattlePrep({ run: (room) => prepareBattle(screen, room), discard: () => void import("./main.ts").then((m) => m.discardPrepared()) });
   if (variant === "web" || !session) {

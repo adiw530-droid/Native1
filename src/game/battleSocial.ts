@@ -11,7 +11,6 @@ import { loadStrings, tOr } from "../lobby/ui/i18n.ts";
 import { BattleChat } from "./battleChat.ts";
 import type { Input } from "./input.ts";
 import { CHAT_KEYS } from "./keymap.ts";
-import { GM_KEY, GmPanel } from "./gmPanel.ts";
 import { BugPopup, ModerationPopup, type PlayerRef } from "./reportPopup.ts";
 import { VoteHud } from "./voteHud.ts";
 import { FONTS } from "../lobby/ui/assets.ts";
@@ -41,7 +40,6 @@ export class BattleSocial {
   private banVote: ModerationPopup | null = null;
   private leaderVote: ModerationPopup | null = null;
   private bug: BugPopup | null = null;
-  private gm: GmPanel | null = null;
   private clock = 0;
   private disposed = false;
   private offBug: () => void;
@@ -98,13 +96,11 @@ export class BattleSocial {
       ModerationPopup.create(mod, "vote"),
       ModerationPopup.create(mod, "leader"),
       BugPopup.create({ host, input: d.input, send: async (t) => (await sendBugReport(t)).message }),
-      Promise.resolve(d.room.isGM || chat.isGM ? new GmPanel({ host, input: d.input, roster: () => this.roster(), send: (t) => chat.send(ChatType.ROOM, t), onLine: (cb) => chat.onLine(cb) }) : null),
     ]);
     const ok = <T>(r: PromiseSettledResult<T>): T | null => (r.status === "fulfilled" ? r.value : (console.error("[battleSocial] scene failed", r.reason), null));
-    const [c, h, r, v, l, b, g] = [ok(results[0]), ok(results[1]), ok(results[2]), ok(results[3]), ok(results[4]), ok(results[5]), ok(results[6])];
-    if (this.disposed) { c?.dispose(); h?.dispose(); r?.dispose(); v?.dispose(); l?.dispose(); b?.dispose(); g?.dispose(); return; }
-    this.chatUi = c; this.hud = h; this.report = r; this.banVote = v; this.leaderVote = l; this.bug = b; this.gm = g;
-    if (g) window.addEventListener("keydown", this.gmKey, true);
+    const [c, h, r, v, l, b] = [ok(results[0]), ok(results[1]), ok(results[2]), ok(results[3]), ok(results[4]), ok(results[5])];
+    if (this.disposed) { c?.dispose(); h?.dispose(); r?.dispose(); v?.dispose(); l?.dispose(); b?.dispose(); return; }
+    this.chatUi = c; this.hud = h; this.report = r; this.banVote = v; this.leaderVote = l; this.bug = b;
   }
 
   /** players of the room battle (human slots): nick + slot */
@@ -126,7 +122,7 @@ export class BattleSocial {
 
   get chatOpen(): boolean { return !!this.chatUi?.isOpen; }
   /** the chat field and the chat history count: both free the pointer like a popup, so no ESC menu and no "click to play" blocker on that unlock (game.ts) */
-  get modalOpen(): boolean { return !!(this.report?.isOpen || this.banVote?.isOpen || this.leaderVote?.isOpen || this.bug?.isOpen || this.gm?.isOpen || this.chatOpen || this.chatUi?.historyOpen); }
+  get modalOpen(): boolean { return !!(this.report?.isOpen || this.banVote?.isOpen || this.leaderVote?.isOpen || this.bug?.isOpen || this.chatOpen || this.chatUi?.historyOpen); }
   /** an Escape that closed the chat field must not open the ESC menu */
   escConsumed(): boolean { return !!this.chatUi?.escConsumed(); }
   isBlockedNick(nick: string): boolean { return chat.isBlocked(nick); }
@@ -135,13 +131,6 @@ export class BattleSocial {
   openBanVote(preselect = -1): void { this.banVote?.open(preselect); }
   openLeaderVote(preselect = -1): void { this.leaderVote?.open(preselect); }
   openBug(prefill = ""): void { this.bug?.open(prefill); }
-  openGm(): void { this.gm?.open(); }
-  private gmKey = (e: KeyboardEvent): void => {
-    if (e.code !== GM_KEY || !this.gm) return;
-    e.preventDefault(); e.stopPropagation();
-    if (this.gm.isOpen) this.gm.close();
-    else if (this.d.canOpenChat() && !this.modalOpen) this.gm.open();
-  };
 
   /** every frame; `dt` real seconds */
   update(dt: number): void {
@@ -206,7 +195,6 @@ export class BattleSocial {
     this.offBug();
     setBugOpener(this.prevBugOpener);
     this.votes.dispose();
-    this.chatUi?.dispose(); this.hud?.dispose(); this.report?.dispose(); this.banVote?.dispose(); this.leaderVote?.dispose(); this.bug?.dispose(); this.gm?.dispose();
-    window.removeEventListener("keydown", this.gmKey, true);
+    this.chatUi?.dispose(); this.hud?.dispose(); this.report?.dispose(); this.banVote?.dispose(); this.leaderVote?.dispose(); this.bug?.dispose();
   }
 }

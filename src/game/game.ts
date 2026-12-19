@@ -17,11 +17,6 @@ import { PB_CAMERA_SHAKE, PB_CHARA, PB_FPS_CAMERA } from "../gameplay/pbConfig";
 import { DEFAULT_WATCH, WATCH, observerRules, type ObserverRules } from "../lobby/core/roomRules";
 import { DEAD_TARGET_HOLD, FLY_SPEED, OBS_CAM, entryView, flyMove, hpColumns, hpFill, hpRowY, nextAfterDead, nextView, observeList, observedNickText, stepTarget, type ObsView } from "./observer";
 import { ObserverHud } from "./pbHud/observerHud";
-import { chat } from "../net/chatClient";
-import { GM_HOTKEYS, gmActive, gmCheats, gmHooks, registerGmActions, resetGmCheats, setGmGate, type GmCheatState } from "./gmCheats";
-import { GmChams } from "./gmChams";
-import { GmEsp } from "./gmEsp";
-import { gmDetector } from "./gmDetector";
 import { NICK_SIZE, PosSlots, flySpeedStep, gmAction, gmNickView, nickSizeStep } from "./observerGm";
 import { KILL_MARKS, ShotKills } from "./pbHud/killmarks";
 import { EscMenu } from "./escMenu";
@@ -65,7 +60,6 @@ import type { PbItemEffects } from "../weapons/types";
 import type { Tint } from "../weapons/effects";
 import { NICK_COLORS } from "./battleChatModel.ts";
 import { isMissionWeapon } from "../weapons/mission";
-import { DevMenu } from "./devMenu";
 import { BOMB, BombMode, type BombInput, type Vec3 as BombVec3 } from "./bombMode";
 import { barOf, isEnemyObjective, type ObjectiveSide } from "./objectives.ts";
 import { BombVisual } from "./bombVisual";
@@ -376,8 +370,7 @@ export class Game implements BotHost {
   private obsPitch = 0;
   private obsSeq = new Map<string, number>();
   private flyYaw = 0;
-  /** GM observer shortcuts (observerGm.ts): ?gm=1 offline, the account authLevel online; saved FLY positions, FLY speed, F5 HUD switch */
-  private gmParam = false;
+  /** GM observer shortcuts (observerGm.ts): server-confirmed GM observer only; saved FLY positions, FLY speed, F5 HUD switch */
   private gmPos = new PosSlots();
   private flySpeed = FLY_SPEED;
   private gmHudOff = false;
@@ -390,26 +383,6 @@ export class Game implements BotHost {
   private flyPos = new THREE.Vector3();
   private bombSites: { area: number; pos: BombVec3 }[] = [];
   private bombRingsOn = false;
-  private devMenu: DevMenu | null = null;
-  // ---- GM cheats (gmCheats.ts): all reads go through gmActive() / gmCheat() ----
-  private gmChams = new GmChams();
-  private gmEsp: GmEsp | null = null;
-  private gmFlyOn = false;
-  private gmFlyPos = new THREE.Vector3();
-  private gmEuler = new THREE.Euler(0, 0, 0, "YXZ");
-  private gmNoFallUntil = 0;
-  private gmEspList: Actor[] = [];
-  private gmBurstFlip = false;
-  private gmBombCool = 0;
-  private gmGrenadeRefill = 0;
-  private gmDetTrackT = 0;
-  /** time of the last map-prop break: a barrel / car blast can kill with the breaker's weapon name, that is no shot through a wall */
-  private gmDetPropT = -99;
-  private gmDetTickT = 0;
-  private gmDetPrev = new Map<string, { x: number; z: number }>();
-  private gmDetDir = new Map<string, THREE.Vector3>();
-  private gmDetSpeed = new Map<string, number>();
-  private gmDetA = new THREE.Vector3(); private gmDetB = new THREE.Vector3(); private gmDetC = new THREE.Vector3();
 
   private constructor(d: GameDeps) {
     this.scene = d.scene;
@@ -570,7 +543,6 @@ export class Game implements BotHost {
     g.wireNet();
     g.match.onKill((k) => {
       g.hud.killfeed(k, g.me.id);
-      if (k.killer?.kind === "remote") { gmDetector.kill(k.killer.id, k.killer.name, k.killer.team, k.headshot); g.detWallKill(k.killer, k.victim, k.weapon); }
       if (k.killer === g.me && k.victim !== g.me && k.killer.team !== k.victim.team) {
         g.hud.registerOwnKill({ headshot: k.headshot, victimId: k.victim.id, weapon: k.weapon, ...g.shotKills.kill(k.victim.id), victimStreak: k.victimStreak ?? 0 });
       }
@@ -578,25 +550,12 @@ export class Game implements BotHost {
     g.match.onPhase((ph) => g.onPhase(ph));
     const mapProps = currentMapProps();
     if (mapProps) mapProps.onAmbient = (p, s) => g.pbWeapons()?.audio.playAt(`objects/${s.clip}`, p.center, { info: propSoundInfo(s) });
-    if (mapProps) mapProps.onBreak = (p, remote) => { g.gmDetPropT = g.time; g.propBroken(p); if (!remote) g.net.sendPropBreak?.(p.index); if (!remote && g.propBreaker) g.propExplosionHurt(g.propBreaker, p); };
+    if (mapProps) mapProps.onBreak = (p, remote) => { g.propBroken(p); if (!remote) g.net.sendPropBreak?.(p.index); if (!remote && g.propBreaker) g.propExplosionHurt(g.propBreaker, p); };
     g.match.addActor(g.me);
 
     const params = new URLSearchParams(location.search);
     const botParam = params.get("bots");
     g.offlineSpectate = g.net.mode === "local" && params.has("spectate");
-    g.gmParam = params.has("gm");
-    setGmGate(() => g.cheatOk());
-    gmDetector.onAlert = (name, why) => { if (gmActive()?.detectAlert) g.hud.notice(name, ` suspicious: ${why}`); };
-    gmHooks.aimDir = (o, f) => { const gm = gmActive(); return gm?.silentAim ? g.gmAimDir(o, f, gm) : null; };
-    registerGmActions({
-      teleport: () => g.gmTeleportToCrosshair(),
-      heal: () => { if (g.me.alive) g.me.hp = g.me.maxHp; },
-      helmet: () => { g.me.helmetLost = false; },
-      killBots: () => g.gmKillBots(),
-      tpEnemy: () => g.gmTeleportToEnemy(),
-      respawn: () => g.gmRespawn(),
-      refillAmmo: () => { g.pbWeapons()?.refill(); }, // WeaponSystem.refill(): full mag + reserve on every owned slot
-    });
     if (g.offlineSpectate) g.spectating = true;
     if ((g.net as unknown as { room?: { gmObserver?: boolean } | null }).room?.gmObserver) g.spectating = true; // joined as a GM observer (room checkbox)
     const maxBots = g.offlineSpectate ? 16 : 15; // spectator: 8 v 8 without the local player
@@ -636,7 +595,6 @@ export class Game implements BotHost {
     if (g.match.cfg.mode === "BOMB") await g.initBomb();
     if (g.match.cfg.mode === "DESTROY" || g.match.cfg.mode === "DEFENCE") g.initDestroy();
     if (g.match.cfg.mode === "ANNIHILATION" || g.match.cfg.mode === "ACE") g.initRounds();
-    g.initDevMenu(); // [TEMP] open to everyone while testing; later GM only
     g.spawnEveryone();
     void RespawnMenu.create(document.getElementById("app") ?? document.body, {
       inventory: d.respawnInventory,
@@ -786,7 +744,7 @@ export class Game implements BotHost {
       if (d >= ex.range) continue;
       dir.copy(chest).sub(at).normalize();
       const wall = this.world.castRay(new this.R.Ray({ x: at.x, y: at.y, z: at.z }, { x: dir.x, y: dir.y, z: dir.z }), d, true, undefined, WORLD_ONLY_QUERY);
-      if (wall && wall.timeOfImpact < d - 0.3 && !(by === this.me && gmActive()?.wallbang)) continue; // the prop's own broken colliders are gone; the map blocks
+      if (wall && wall.timeOfImpact < d - 0.3) continue; // the prop's own broken colliders are gone; the map blocks
       const dmg = Math.round(ex.damage * (1 - d / ex.range));
       if (dmg <= 0) continue;
       if (by === this.me) this.shotKills.hit(a.id, blast, true);
@@ -822,8 +780,7 @@ export class Game implements BotHost {
     let colliderHandle: number | undefined = wh?.collider.handle;
     let actorId: string | null = null;
     let zone: HitZone | null = null;
-    // GM wallbang: the shot ignores the world and reaches the first actor on the ray
-    let reach = shooter === this.me && gmActive()?.wallbang ? Infinity : dist;
+    let reach = dist;
     for (const a of this.actors()) {
       if (a === shooter || !a.alive) continue;
       const h = rayVsActor(origin, dir, Math.min(reach, maxDist), a);
@@ -836,7 +793,6 @@ export class Game implements BotHost {
         colliderHandle = undefined;
       }
     }
-    if (actorId && zone && shooter === this.me && gmActive()?.autoHead) zone = "head"; // GM auto headshot
     const point = origin.clone().addScaledVector(dir, Number.isFinite(dist) ? dist : maxDist);
     return { point, normal, distance: dist, actorId, zone, colliderHandle };
   }
@@ -857,20 +813,17 @@ export class Game implements BotHost {
   }
 
   private applyHit(attacker: Actor, target: Actor, weapon: string, base: number, pen: number, zone: HitZone, falloff: number, point: THREE.Vector3, preScaled = false, from?: THREE.Vector3, explosion?: boolean): void {
-    if (attacker === this.me) { const gm = gmActive(); if (gm) base *= gm.damageMult; }
     this.noteDeathHit(attacker, target, weapon, base, zone, point, from, explosion);
     if (target.kind === "remote") {
       // Client-authoritative: tell the victim's client; it applies damage and reports the kill.
       const now = this.time;
       const wasAlive = target.alive;
-      const hpBefore = target.hp;
       const res = computeDamage({ target, attacker, base, zone, helmetPenetrate: pen, falloff, preScaled, now, room: this.room }); this.match.addDamage(attacker.id, res.dealt);
       // the victim's own state decides death: a predicted kill here would flip alive false -> true on the next state,
       // which RemoteActor.apply reads as a respawn (spawn-protection blink + helmet back on the head next to the dropped one)
       target.alive = wasAlive;
       const ev: HitEvent = { attackerId: attacker.id, victimId: target.id, weapon, zone, baseDamage: base, preScaled, helmetPenetrate: pen, falloff, point: [point.x, point.y, point.z], t: now, helmetBlocked: res.helmetBlocked };
       this.net.sendHit(ev);
-      if (attacker === this.me && !res.helmetBlocked) gmDetector.hitSent(target.id, target.name, target.team, hpBefore, res.dealt, now);
       // shooter side: the remote victim's helmet flies off here too; its banner + voice are the victim's own
       if (res.helmetBlocked) this.popHelmet(target, attacker);
       else this.popBeret(target, attacker, zone, res.blocked);
@@ -889,7 +842,6 @@ export class Game implements BotHost {
 
   /** The damage of a hit lands on an actor this client owns (itself, or a bot it hosts). `fromNet`: a remote player's hit on our bot. */
   private applyHitLocal(attacker: Actor, target: Actor, weapon: string, base: number, pen: number, zone: HitZone, falloff: number, point: THREE.Vector3, preScaled: boolean, fromNet: boolean): void {
-    if (target === this.me && gmActive()?.god) return; // GM god mode
     const res = computeDamage({ target, attacker, base, zone, helmetPenetrate: pen, falloff, preScaled, now: this.time, room: this.room }); this.match.addDamage(attacker.id, res.dealt);
     // online AI room: the other peers see a hit of ours on a bot as a hit on its slot (helmet pop, kill-feed weapon)
     if (!fromNet && target.kind === "bot" && this.net.mode === "net") {
@@ -929,7 +881,6 @@ export class Game implements BotHost {
   }
 
   private onDeath(victim: Actor, killer: Actor | null, weapon: string, headshot: boolean): void {
-    if (victim === this.me && weapon !== "Queda" && gmActive()?.god) { victim.hp = victim.maxHp; return; } // GM god mode (falling out of the map still kills)
     victim.alive = false;
     victim.hp = 0;
     this.match.registerKill({ killer, victim, weapon, headshot, time: this.time });
@@ -1447,35 +1398,6 @@ export class Game implements BotHost {
     return isMissionWeapon(this.pbWeapons()?.getHudState().id);
   }
 
-  // ---- F1 test menu (offline) ----
-  private initDevMenu(): void {
-    const b = () => this.bomb;
-    const site = (area: number) => this.bombSites.find((s) => s.area === area);
-    const A: { label: () => string; run: () => void }[] = [
-      { label: () => `Trocar de time (agora: ${this.me.team === 0 ? "TR / vermelho" : "CT / azul"})`, run: () => { this.me.team = (1 - this.me.team) as 0 | 1; this.spawnActor(this.me); } },
-      { label: () => "Full life", run: () => { this.me.hp = this.me.maxHp; } },
-      { label: () => "Kill all bots", run: () => { for (const x of this.bots) if (x.alive) this.onDeath(x, this.me, "Debug", false); } },
-    ];
-    if (this.bomb) {
-      const bm = () => b()!;
-      A.push(
-        { label: () => "Go to bomb site A", run: () => { const s = site(0); if (s) this.player.teleportFeet(new THREE.Vector3(s.pos[0] + 1, s.pos[1], s.pos[2]), this.player.yaw); } },
-        { label: () => "Go to bomb site B", run: () => { const s = site(1); if (s) this.player.teleportFeet(new THREE.Vector3(s.pos[0] + 1, s.pos[1], s.pos[2]), this.player.yaw); } },
-        { label: () => "Plant bomb at site A (instant)", run: () => { const s = site(0); if (s && bm().state === "idle") this.devPlant(0, s.pos); } },
-        { label: () => "Plant bomb at site B (instant)", run: () => { const s = site(1); if (s && bm().state === "idle") this.devPlant(1, s.pos); } },
-        { label: () => "Explode bomb now", run: () => { if (bm().state !== "planted") return; if (this.bombRoom) this.bombRoom.devBomb(1); else bm().fuseLeft = 0.05; } },
-        { label: () => "New round (clear bomb)", run: () => { if (this.bombRoom) { this.bombRoom.devBomb(2); return; } bm().reset(0); this.bombVis?.clear(); this.match.beginRound(this.match.round + 1, this.match.score[0], this.match.score[1]); } },
-        { label: () => `Site rings: ${this.bombRingsOn ? "ON" : "OFF"}`, run: () => { this.bombRingsOn = !this.bombRingsOn; if (this.bombRingsOn) this.bombVis?.showSites(this.bombSites); else this.bombVis?.hideSites(); } },
-      );
-    }
-    this.devMenu = new DevMenu(this.bomb ? "Tests — bomb" : "Testing", A.slice(0, 10), "Local tests (online, these only affect this client; thereafter, only GM). The C4 is in slot 6 (key 6) for the TR side.");
-  }
-
-  /** F2 plant: online it goes through the server (5156 -> ACK 5157 to everyone); offline it plants directly */
-  private devPlant(site: number, pos: BombVec3): void {
-    if (this.bombRoom) this.bombRoom.bombInstall(site, pos);
-    else this.onBombPlanted(site, pos);
-  }
 
   /**
    * CHud::SetMissionNoticeString (0x73f7a0, text node +0x2a0, lifetime 3 s = [0xb228e4]): the STBL_IDX_BOMB_MISSION_* / MISSION_* strings,
@@ -1570,9 +1492,7 @@ export class Game implements BotHost {
       if (!a.alive || a.kind === "remote") continue;
       const pts = blastPoints(a);
       const o = { ...C4_BLAST, passes: 2, hp: a.hp };
-      // without the WeaponSystem (?weapons=adapter dev mode) there is no world cast to block the lines
-      const bang = !!gmActive()?.wallbang && a !== this.me; // GM wallbang: the blast ignores walls for everyone else
-      const hits = ws && !bang ? ws.blastHits(pts, c, o)
+      const hits = ws ? ws.blastHits(pts, c, o)
         : explosionHits(o, { ikDist: pts.ik.distanceTo(c), rootDist: pts.root.distanceTo(c), headClear: true, ikClear: true });
       if (hits.length) this.noteDeathHit(null, a, "C4", C4_BLAST.damage, "torso", pts.root, c, true);
       for (const h of hits) {
@@ -1626,7 +1546,6 @@ export class Game implements BotHost {
       plantHeld: ok && c4InHand && this.input.button(0), defuseHeld: ok && keyHeld(this.input, "action"),
       hasC4: this.me.team === b.attackers,
     };
-    this.gmInstantBomb(b, inp);
     const before = b.action;
     b.update(dt, inp);
     this.bombHints(b, inp, dt);
@@ -1888,15 +1807,12 @@ export class Game implements BotHost {
     this.ambient?.dispose();
     this.drops?.clear();
     this.bombVis?.dispose();
-    this.devMenu?.dispose();
     this.obsHud?.dispose();
     this.radio?.dispose();
     this.weapons?.dispose?.();
     this.input.dispose();
     this.hud.dispose();
     this.nameTags.dispose();
-    this.gmChams.dispose(); this.gmEsp?.dispose(); this.gmEsp = null;
-    resetGmCheats(); setGmGate(() => false); gmHooks.aimDir = null; gmDetector.reset(); gmDetector.onAlert = null; gmDetector.enabled = false;
     document.getElementById("pbhud")?.remove();
     this.onMatchEnd = null;
     this.unsubSettings?.();
@@ -1920,10 +1836,9 @@ export class Game implements BotHost {
       this.lastFire.set(this.me.id, this.time);
       this.lastHeavy = !!e.heavy;
       this.me.invulnUntil = Math.min(this.me.invulnUntil, this.time); // firing drops spawn protection
-      if (!gmActive()?.noRecoil) this.player.addRecoil(e.recoilPitch, e.recoilYaw);
+      this.player.addRecoil(e.recoilPitch, e.recoilYaw);
       // WeaponGrenade::Throw 0x62ebb3: the thrower's own "Granada!" (AUTO 1: voice only) + radio 0x1f to the team
       if (e.thrown) this.sendRadio(radioId(3, 1));
-      if (e.thrown && gmActive()?.infGrenade) this.gmGrenadeRefill = this.time + 0.8; // GM infinite grenade: refill after the throw is fully out
       this.shadowVisual.fire();
     });
     this.weapons.onHit((e) => {
@@ -1978,7 +1893,6 @@ export class Game implements BotHost {
           const db = this.pbWeapons()?.db;
           const def = (ra.weaponId && db?.def(ra.weaponId)) || (db && db.find(ra.weaponName) && db.def(db.find(ra.weaponName)!.id));
           if (!def) return;
-          gmDetector.fire(ra.id, this.time, (def as { fireDelay?: number }).fireDelay ?? 0);
           const muzzle = ra.muzzle(tMuzzle);
           this.pbWeapons()?.audio.fireAt(def, muzzle, ra.id, { silencer: ra.silencerOn, zoom: ra.aiming });
           // flash + tracer + impact from the replicated aim (eye ray; the shot itself is the shooter's own client). The ray takes
@@ -2016,7 +1930,6 @@ export class Game implements BotHost {
       if (left) this.hud.notice(left.name, tOr("STBL_IDX_GAME_BYE_PLAYER", " He left the fight.")); // ProcessGameContext 0x768fa5
       this.remotes.get(id)?.dispose();
       this.remotes.delete(id);
-      gmDetector.remove(id); this.gmDetDir.delete(id);
       this.match.removeActor(id);
       this.hitColliders.remove(id);
       // 1v1 (and any match with no bots): the opponent quitting leaves no enemy left, so end the
@@ -2029,7 +1942,6 @@ export class Game implements BotHost {
       }
     });
     this.net.onRemoteHit((e) => {
-      { const att = this.actorById(e.attackerId); if (att?.kind === "remote" && !e.preScaled) gmDetector.hit(att.id, att.name, att.team, e.baseDamage, this.pbWeapons()?.db.find(e.weapon)?.damage ?? 0, this.time); }
       // a remote player's hit on a bot WE host: the bot is ours, so its hp is ours to take
       const bot = this.bots.find((b) => b.id === e.victimId);
       if (bot) {
@@ -2058,7 +1970,6 @@ export class Game implements BotHost {
         return;
       }
       if (!this.me.alive) return;
-      if (gmActive()?.god) return; // GM god mode: a remote hit on us does nothing
       const attacker = this.actorById(e.attackerId);
       const res = computeDamage({ target: this.me, attacker, base: e.baseDamage, zone: e.zone, helmetPenetrate: e.helmetPenetrate, falloff: e.falloff, preScaled: e.preScaled, now: this.time, room: this.room });
       if (res.blocked) return;
@@ -2196,7 +2107,6 @@ export class Game implements BotHost {
   /** dt = clamped step (physics/animation); wallDt = real elapsed, so the match clock (spawn protection, timers) keeps
    *  real time when the tab is occluded/throttled (rAF paused, ~1 Hz timer) instead of running ~20x slow. */
   update(dt: number, wallDt = dt): void {
-    { const ts = gmActive(); if (ts && ts.timeScale !== 1) dt *= ts.timeScale; } // GM time scale (wallDt keeps the real dt for the clock)
     const clockDt = Math.min(Math.max(wallDt, dt), 10);
     this.time += clockDt;
     this.match.update(clockDt);
@@ -2209,17 +2119,12 @@ export class Game implements BotHost {
 
     // Player
     if (this.me.alive) {
-      const gm = this.gmCheat();
-      const noclip = !!gm?.noclip && live;
-      this.applyGmMovement(gm);
-      if (gm?.god) this.me.hp = this.me.maxHp;
       const landing = this.player.update(dt, {
-        move: live && !this.escMenu?.isOpen && !this.finalOn && !noclip, look: inp.locked && !this.finalOn, aiming: !!this.weapons.getState().zoomFov,
+        move: live && !this.escMenu?.isOpen && !this.finalOn, look: inp.locked && !this.finalOn, aiming: !!this.weapons.getState().zoomFov,
         hold: !!this.bomb?.action, // plant / defuse hold: forced crouch, no walk / jump (Cmd_Install 0x78ade0, Cmd_Uninstall 0x78ee00)
       });
-      if (noclip) this.gmNoclipStep(dt, gm!); else this.gmNoclipEnd();
       const fd = this.player.fallDamage(landing); // title FallDown_Damage raises the min height (player.titleMove.fall)
-      if (fd > 0 && live && !gm?.god && !gm?.noFall && this.time >= this.gmNoFallUntil) {
+      if (fd > 0 && live) {
         this.me.hp = Math.max(0, this.me.hp - fd);
         this.me.onDamaged(null, fd, "limb");
         if (this.me.hp <= 0) this.onDeath(this.me, null, "Queda", false);
@@ -2245,7 +2150,7 @@ export class Game implements BotHost {
         }
       }
       this.wasGrounded = grounded;
-      if (this.bounds && feetY < this.bounds.min.y - 10 && this.me.alive && !noclip) this.onDeath(this.me, null, "Queda", false);
+      if (this.bounds && feetY < this.bounds.min.y - 10 && this.me.alive) this.onDeath(this.me, null, "Queda", false);
       this.player.updateCamera();
       this.endObserver();
     } else {
@@ -2286,17 +2191,9 @@ export class Game implements BotHost {
       const d = this.pbWeapons()?.dropCurrent();
       if (d) this.localDrop(d.def.id, d.slot, d.ammo, d.reserve, false);
     }
-    const gmT = canShoot ? gmActive() : null;
-    const trig = !!gmT?.trigger && this.gmTriggerOn(gmT);
-    // GM burst ammo: sniper / shotgun fire every frame while LMB is held (the weapon's own fire delay still paces it)
-    const fam = this.weapons.getState().family as string | undefined;
-    const burstOn = !!gmT?.burstAmmo && inp.button(0) && (fam === "SR" || fam === "SG" || fam === "SHOTGUN");
-    // semi-auto / pump / bolt weapons only shoot on a fresh press: while LMB is held, release and re-press every other frame
-    this.gmBurstFlip = burstOn ? !this.gmBurstFlip : false;
-    const burstPulse = burstOn && this.gmBurstFlip;
     const wi: WeaponInput = {
-      fire: canShoot && ((inp.button(0) && !(burstOn && !this.gmBurstFlip)) || trig || burstPulse),
-      firePressed: canShoot && (inp.buttonPressed(0) || trig || burstPulse),
+      fire: canShoot && inp.button(0),
+      firePressed: canShoot && inp.buttonPressed(0),
       aim: this.localAiming,
       cancelZoom: this.match.phase === "ended" || this.finalOn,
       reload: canShoot && pressed(inp, "reload"),
@@ -2319,11 +2216,7 @@ export class Game implements BotHost {
       crouching: this.player.isCrouching(),
       grounded: this.player.isGrounded(),
       moveRatio: this.player.speedRatio(),
-      shoot: (o, d, max) => {
-        const gmx = gmActive(); const aim = gmx?.silentAim ? this.gmAimDir(o, fwd, gmx) : null; // GM silent aim
-        const r = this.shoot(this.me, o, aim ?? (gmx?.noSpread ? fwd : d), max); // GM no-spread: bullet goes down the crosshair
-        return r;
-      },
+      shoot: (o, d, max) => this.shoot(this.me, o, d, max),
     });
     const ws = this.weapons.getState();
     this.me.weaponName = ws.name;
@@ -2340,8 +2233,6 @@ export class Game implements BotHost {
     if (ws.reloading && !this.wasReloading) this.shadowVisual.reload();
     this.wasReloading = ws.reloading;
     const ready = !!this.pbWeapons()?.isThrowReady();
-    // GM infinite grenade: never touch the weapon while the pin is out (a refill then cancelled the throw); top up afterwards
-    if (this.gmGrenadeRefill > 0 && !ready && this.time >= this.gmGrenadeRefill) { this.gmGrenadeRefill = 0; if (gmActive()?.infGrenade) this.pbWeapons()?.refill(); }
     if (ready && !this.wasThrowReady) this.shadowVisual.throwReady(); // own shadow: the pin-out pose too
     this.wasThrowReady = ready;
 
@@ -2412,7 +2303,6 @@ export class Game implements BotHost {
 
     this.weapons.setVisible?.(this.me.alive || (!!this.specTarget && this.obsView === "fps")); // the observer sees the target's arms + weapon in his first-person view only
     this.updateHud(dt, ws.spreadDeg);
-    this.updateGmVisuals(dt);
     inp.endFrame();
   }
 
@@ -2481,134 +2371,10 @@ export class Game implements BotHost {
     return true;
   }
 
-  // ---- GM cheats ----------------------------------------------------------------------------------------------------
-  /** a REAL GM: the server's role online (chat.isGM / room.isGM); ?gm=1 only counts offline, so a URL param cannot unlock cheats in a live room */
-  private cheatOk(): boolean {
-    const room = (this.net as unknown as { room?: { isGM?: boolean } | null }).room;
-    return chat.isGM || !!room?.isGM || (this.net.mode === "local" && this.gmParam);
-  }
-
-  private gmCheat(): GmCheatState | null { return gmActive(); }
-
-  /** speed / jump multipliers through Player.titleMove (the same multipliers the title effects use) */
-  private gmBaseTitle = { move: 1, jump: 1, accel: 1, fall: 1 };
-  private gmTitleScaled = false;
-  private applyGmMovement(gm: GmCheatState | null): void {
-    const want = !!gm && (gm.speedMult !== 1 || gm.jumpMult !== 1);
-    if (want && gm) {
-      if (!this.gmTitleScaled) { const t = this.player.titleMove; this.gmBaseTitle = { move: t.move, jump: t.jump, accel: t.accel, fall: t.fall }; this.gmTitleScaled = true; }
-      const b = this.gmBaseTitle;
-      this.player.titleMove = { move: b.move * gm.speedMult, jump: b.jump * gm.jumpMult, accel: b.accel * gm.speedMult, fall: b.fall };
-    } else if (this.gmTitleScaled) { this.player.titleMove = { ...this.gmBaseTitle }; this.gmTitleScaled = false; }
-  }
-
-  /** noclip: the Player is not simulated for movement (move=false); we fly its feet along the camera view and teleport it */
-  private gmNoclipStep(dt: number, gm: GmCheatState): void {
-    const inp = this.input;
-    if (!this.gmFlyOn) { this.me.feet(this.gmFlyPos); this.gmFlyOn = true; }
-    if (inp.locked && !this.escMenu?.isOpen && !this.finalOn) {
-      this.gmEuler.setFromQuaternion(this.camera.quaternion, "YXZ");
-      flyMove(this.gmFlyPos, this.gmEuler.y, this.gmEuler.x, {
-        forward: keyHeld(inp, "forward"), back: keyHeld(inp, "back"), left: keyHeld(inp, "left"), right: keyHeld(inp, "right"),
-        up: inp.key("Space"), down: inp.key("ControlLeft") || inp.key("ControlRight"),
-      }, gm.flySpeed, dt);
-    }
-    // teleportFeet resets the look pitch (it is a respawn helper): keep it, or the crosshair can never be aimed up / down while flying
-    const keepPitch = this.player.pitch;
-    this.player.teleportFeet(this.gmFlyPos, this.player.yaw);
-    (this.player as unknown as { pitch: number }).pitch = keepPitch;
-    this.gmNoFallUntil = this.time + 1.5;
-  }
-
-  private gmNoclipEnd(): void {
-    if (!this.gmFlyOn) return;
-    this.gmFlyOn = false;
-    (this.player.velocity as THREE.Vector3).set?.(0, 0, 0);
-    this.gmNoFallUntil = this.time + 1.5;
-  }
-
-  private gmTmp = new THREE.Vector3();
-  private gmBody = new THREE.Vector3();
-  private gmDir = new THREE.Vector3();
-  private gmBest = new THREE.Vector3();
-  private gmFwd = new THREE.Vector3();
-
-  /** direction from `o` to the aimed body part (gm.aimBone) of the best enemy inside the aim cone (gm.aimPriority); null = none */
-  private gmAimDir(o: THREE.Vector3, fwd: THREE.Vector3, gm: GmCheatState): THREE.Vector3 | null {
-    let best: THREE.Vector3 | null = null, bestKey = Infinity;
-    const cosMax = Math.cos(THREE.MathUtils.degToRad(gm.aimFov));
-    const k = gm.aimBone === "head" ? 1 : gm.aimBone === "legs" ? 0.3 : 0.72; // fraction of the way from the feet to the eye
-    for (const a of this.actors()) {
-      if (a === this.me || !a.alive || a.team === this.me.team) continue;
-      const feet = a.feet(this.gmBody), eye = a.eye(this.gmTmp);
-      const pt = this.gmBody.copy(feet).lerp(eye, k);
-      if (gm.aimBone === "head") pt.y += 0.05;
-      const d = this.gmDir.copy(pt).sub(o), dist = d.length();
-      if (dist < 0.1) continue;
-      d.divideScalar(dist);
-      const dot = d.dot(fwd);
-      if (dot < cosMax) continue;
-      if (gm.aimVisible) {
-        const wh = this.world.castRay(new this.R.Ray({ x: o.x, y: o.y, z: o.z }, { x: d.x, y: d.y, z: d.z }), dist, true, undefined, WORLD_ONLY_QUERY);
-        if (wh && wh.timeOfImpact < dist - 0.3) continue; // wall in between
-      }
-      const key = gm.aimPriority === "distance" ? dist : gm.aimPriority === "hp" ? a.hp + dist * 1e-4 : -dot;
-      if (key < bestKey) { bestKey = key; best = this.gmBest.copy(d); }
-    }
-    return best;
-  }
-
-  /** triggerbot: an enemy is on the crosshair (or in the silent-aim cone) */
-  private gmTriggerOn(gm: GmCheatState): boolean {
-    const o = this.player.eyePosition(this._eye), f = this.camera.getWorldDirection(this.gmFwd);
-    if (gm.silentAim && this.gmAimDir(o, f, gm)) return true;
-    const h = this.shoot(this.me, o, f, 120), t = h.actorId ? this.actorById(h.actorId) : null;
-    return !!t && t.team !== this.me.team;
-  }
-
-  /** kills every bot (bots only: remote players decide their own death) */
-  gmKillBots(): void {
-    if (!this.cheatOk()) return;
-    for (const x of this.bots) if (x.alive) this.onDeath(x, this.me, "Debug", false);
-  }
-
-  /** teleport next to the nearest living enemy */
-  gmTeleportToEnemy(): void {
-    if (!this.cheatOk() || !this.me.alive) return;
-    const mine = this.me.feet(new THREE.Vector3());
-    let best: Actor | null = null, bd = Infinity;
-    for (const a of this.actors()) {
-      if (a === this.me || !a.alive || a.team === this.me.team) continue;
-      const d = a.feet(this.gmTmp).distanceTo(mine);
-      if (d < bd) { bd = d; best = a; }
-    }
-    if (!best) return;
-    const p = best.feet(new THREE.Vector3()); p.x += 1.2; p.y += 0.1;
-    this.player.teleportFeet(p, this.player.yaw);
-    this.gmNoFallUntil = this.time + 1.5;
-  }
-
-  /** skip the respawn timer */
-  gmRespawn(): void {
-    if (!this.cheatOk() || this.me.alive) return;
-    this.respawnAt.delete(this.me.id);
-    this.spawnActor(this.me);
-  }
-
-  /** teleport to the point under the crosshair (Delete / panel button) */
-  gmTeleportToCrosshair(): void {
-    if (!this.cheatOk() || !this.me.alive) return;
-    const eye = this.player.eyePosition(new THREE.Vector3());
-    const dir = this.camera.getWorldDirection(new THREE.Vector3());
-    const hit = this.shoot(this.me, eye, dir, 500);
-    if (!Number.isFinite(hit.distance)) return; // sky
-    const p = hit.point.clone();
-    if (hit.normal) { p.addScaledVector(hit.normal, 0.6); if (hit.normal.y > 0.5) p.y += 0.05; } // step off the wall / onto the floor
-    this.player.teleportFeet(p, this.player.yaw);
-    this.gmNoFallUntil = this.time + 1.5;
-  }
-
   /** Quick turn: 180 degrees at once (keyboard QUICK_TURN_KEY and the on-screen "Balik badan" button). Not while a menu / popup / chat is open, dead or on the result screen. */
+  get isEscMenuOpen(): boolean { return !!this.escMenu?.isOpen; }
+  closeEscMenu(): void { this.escMenu?.close(); }
+
   quickTurn(): void {
     const inp = this.input;
     if (!inp.locked || !this.me.alive || this.finalOn || this.escMenu?.isOpen || this.respawnMenu?.isOpen || this.social?.modalOpen) return;
@@ -2616,117 +2382,10 @@ export class Game implements BotHost {
     this.player.updateCamera();
   }
 
-  /** hotkeys + wallhack + ESP, once per frame at the end of update() */
-  private updateGmVisuals(dt: number): void {
-    const gm = this.gmCheat();
-    const inp = this.input;
-    if (gm && inp.locked && this.me.alive && !this.finalOn) {
-      if (inp.keyPressed(GM_HOTKEYS.teleport)) this.gmTeleportToCrosshair();
-      if (inp.keyPressed(GM_HOTKEYS.noclip)) gmCheats.noclip = !gmCheats.noclip;
-    }
-    const others = this.gmEspList; others.length = 0;
-    if (gm && (gm.wallhack || gm.esp || gm.radar || gm.detector)) for (const a of this.actors()) if (a !== this.me && a.alive) others.push(a);
-    this.gmChams.update(this.scene, dt, gm?.wallhack ? others.map((a) => ({ actor: a, color: a.team !== this.me.team ? 0xff3b3b : 0x3b9bff })) : [], !!gm?.wallhack);
-    if (gm && (gm.esp || gm.radar || gm.silentAim || gm.detector)) (this.gmEsp ??= new GmEsp()).update(this.camera, this.me.team, this.me.feet(this._w), others, gm);
-    else if (this.gmEsp) { this.gmEsp.dispose(); this.gmEsp = null; }
-    this.updateDetector(dt, gm);
-  }
-
-  /** instant plant / defuse: the hold is skipped as soon as the normal conditions (C4 in hand + inside a site / near the planted bomb) are met */
-  private gmInstantBomb(b: BombMode, inp: BombInput): void {
-    if (!gmActive()?.instantBomb || !inp.alive || this.time < this.gmBombCool) return;
-    if (inp.plantHeld && inp.hasC4 && b.state === "idle" && b.siteAt(inp.pos) >= 0) {
-      let site: { area: number; pos: BombVec3 } | null = null, bd = Infinity;
-      for (const s of this.bombSites) { const d = Math.hypot(s.pos[0] - inp.pos[0], s.pos[2] - inp.pos[2]); if (d < bd) { bd = d; site = s; } }
-      if (!site) return;
-      this.gmBombCool = this.time + 1;
-      if (this.bombRoom) this.bombRoom.bombInstall(site.area, site.pos);
-      else this.onBombPlanted(site.area, site.pos, true);
-    } else if (inp.defuseHeld && b.canDefuse(inp)) {
-      this.gmBombCool = this.time + 1;
-      if (this.bombRoom) this.bombRoom.bombUninstall();
-      else this.onBombDefused();
-    }
-  }
-
-  /** height of the ground under a point (m), 8 = none within reach */
-  private groundGap(x: number, y: number, z: number): number {
-    const hit = this.world.castRay(new this.R.Ray({ x, y: y + 0.2, z }, { x: 0, y: -1, z: 0 }), 8, true, undefined, WORLD_ONLY_QUERY);
-    return hit ? hit.timeOfImpact - 0.2 : 8;
-  }
-
-  /** cheat detector: feeds gmDetector with the remote players (position / view / wall tracking); shots, hits and kills are fed from their own events */
-  private updateDetector(dt: number, gm: GmCheatState | null): void {
-    gmDetector.enabled = !!gm?.detector && this.match.live; // no flags in the countdown / round end
-    gmDetector.sens = gm?.detectSens ?? 1;
-    if (!gm?.detector) return;
-    const now = this.time, a = this.gmDetA, b = this.gmDetB, c = this.gmDetC;
-    for (const r of this.remotes.values()) {
-      const f = r.feet(a), d = r.viewDir(b);
-      gmDetector.sample(now, { id: r.id, name: r.name, team: r.team, alive: r.alive, x: f.x, y: f.y, z: f.z, dx: d.x, dy: d.y, dz: d.z }, () => this.groundGap(f.x, f.y, f.z));
-    }
-    gmDetector.settle(now, (id) => { const r = this.remotes.get(id); return r ? { hp: r.hp, alive: r.alive } : null; });
-    this.gmDetTrackT -= dt;
-    if (this.gmDetTrackT > 0) return;
-    this.gmDetTrackT = 0.1;
-    const el = Math.max(0.05, now - this.gmDetTickT);
-    this.gmDetTickT = now;
-    const all = [...this.actors()];
-    // horizontal speed of every actor over this tick: a crosshair parked on a wall (cover fire, pre-aim) never follows a moving target
-    for (const e of all) {
-      const f = e.feet(c), p = this.gmDetPrev.get(e.id);
-      this.gmDetSpeed.set(e.id, p ? Math.hypot(f.x - p.x, f.z - p.z) / el : 0);
-      this.gmDetPrev.set(e.id, { x: f.x, z: f.z });
-    }
-    for (const r of this.remotes.values()) {
-      let seen = false;
-      const dir = r.viewDir(b);
-      const prev = this.gmDetDir.get(r.id);
-      const turn = prev ? Math.acos(Math.max(-1, Math.min(1, prev.dot(dir)))) : 0; // his aim is actually moving
-      if (prev) prev.copy(dir); else this.gmDetDir.set(r.id, dir.clone());
-      if (r.alive && turn > 0.01) {
-        const eye = r.eye(a);
-        for (const e of all) {
-          if (e === r || !e.alive || e.team === r.team || (this.gmDetSpeed.get(e.id) ?? 0) < 2.5) continue;
-          const t = e.feet(c);
-          let blocked = 0, locked = false;
-          for (const h of [1.2, 1.65]) { // chest and head must BOTH be behind the world, else it is a corner / edge
-            const dx = t.x - eye.x, dy = t.y + h - eye.y, dz = t.z - eye.z, dist = Math.hypot(dx, dy, dz);
-            if (dist < 8) { blocked = -9; break; }
-            if (h === 1.2) locked = (dx * dir.x + dy * dir.y + dz * dir.z) / dist >= 0.9997; // within ~1.4 degrees
-            if (!locked) break;
-            const wall = this.world.castRay(new this.R.Ray({ x: eye.x, y: eye.y, z: eye.z }, { x: dx / dist, y: dy / dist, z: dz / dist }), dist, true, undefined, WORLD_ONLY_QUERY);
-            if (wall && wall.timeOfImpact < dist - 0.5) blocked++;
-          }
-          if (locked && blocked === 2) { seen = true; break; }
-        }
-      }
-      gmDetector.track(r.id, el, seen);
-    }
-  }
-
-  /** cheat detector: a remote player's kill with the map between his eye and the victim (chest AND head both blocked).
-   *  Bullets never pass the map (only the GM wallbang cheat does, see applyHit), so a gun kill through geometry is flagged.
-   *  Knives, grenades, C4, falls and prop blasts are no shots through a wall and are skipped. Reported through gmDetector.onAlert,
-   *  the same notice as its other flags. */
-  private detWallKill(killer: Actor, victim: Actor, weapon: string): void {
-    if (!gmDetector.enabled || killer === victim || killer.team === victim.team) return;
-    if (this.time - this.gmDetPropT < 1.5) return; // a prop blast just went off
-    const def = this.pbWeapons()?.db.find(weapon);
-    if (!def || def.family === "KNIFE" || def.family === "GRENADE" || weapon === "C4") return;
-    const eye = killer.eye(this.gmDetA), feet = victim.feet(this.gmDetC);
-    let blocked = 0;
-    for (const h of [1.2, 1.65]) { // chest and head must BOTH be behind the world, else it is a corner / edge
-      const dx = feet.x - eye.x, dy = feet.y + h - eye.y, dz = feet.z - eye.z, dist = Math.hypot(dx, dy, dz);
-      if (dist < 2) return;
-      const wall = this.world.castRay(new this.R.Ray({ x: eye.x, y: eye.y, z: eye.z }, { x: dx / dist, y: dy / dist, z: dz / dist }), dist, true, undefined, WORLD_ONLY_QUERY);
-      if (wall && wall.timeOfImpact < dist - 0.5) blocked++;
-    }
-    if (blocked === 2) gmDetector.onAlert?.(killer.name, `killed ${victim.name} through a wall (${weapon})`);
-  }
-
+  /** Only a server-confirmed GM observer room enables GM observer camera controls. */
   private isGM(): boolean {
-    return this.gmParam || chat.isGM || !!(this.net as unknown as { room?: { isGM?: boolean } | null }).room?.isGM; // chat.isGM: the server's GM notice in the lobby
+    const room = (this.net as unknown as { room?: { isGM?: boolean; gmObserver?: boolean } | null }).room;
+    return this.net.mode === "net" && !!room?.isGM && !!room?.gmObserver;
   }
 
   /** GM keyboard block (observerGm.ts): returns a target step (-1 / 1) for Shift+1 / Shift+2; the view, saved positions and F5 act here */
@@ -3101,7 +2760,7 @@ export class Game implements BotHost {
       if (a === this.me) continue;
       const enemy = a.team !== this.me.team;
       const recentlyFired = this.time - (this.lastFire.get(a.id) ?? (a instanceof RemoteActor ? a.lastFire : -999)) < 1.5;
-      if (enemy && (!a.alive || (!recentlyFired && !gmActive()?.radar))) continue; // PB radar: enemies show when they shoot (GM radar hack: always)
+      if (enemy && (!a.alive || !recentlyFired)) continue; // PB radar: enemies show only when they shoot
       const f = a.feet(this._w); // x/z copied into the blip right away; _w is rewritten by the eye() call below
       blips.push({ x: f.x, z: f.z, team: a.team, alive: a.alive });
     }

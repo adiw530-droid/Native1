@@ -20,6 +20,19 @@ import { ICON, RADIO_ICONS, SLOT_ICONS } from "./virtual-icons";
  *   localStorage dan dipakai lagi pada sesi berikutnya. Lihat bagian "CUSTOM LAYOUT" di bawah.
  */
 
+export interface VirtualGameHandle {
+  isEscMenuOpen?: boolean;
+  closeEscMenu?: () => void;
+  quickTurn?: () => void;
+}
+
+let activeGameHandle: VirtualGameHandle | null = null;
+
+/** Registers the active Game instance for virtual controls without exposing window.__pb. */
+export function setActiveGameHandle(game: VirtualGameHandle | null): void {
+  activeGameHandle = game;
+}
+
 export interface VirtualKeyMappingOptions {
   sensitivityX?: number;
   sensitivityY?: number;
@@ -184,7 +197,7 @@ export class VirtualKeyMapping {
   private snapshot: { items: Record<string, ItemLayout>; opacity: number; scale: number } | null = null;
   private panel: HTMLDivElement | null = null;
 
-  /** Fallback menu state when window.__pb is not available. */
+  /** Fallback menu state when no game handle is registered. */
   private localMenu = false;
 
   private hudHidden = new Set<Element>();
@@ -398,7 +411,7 @@ export class VirtualKeyMapping {
     // 2) fallback: the game's Escape handler. Skipped when step 1 already closed the menu,
     //    otherwise a toggle-style Escape handler would re-open it right away.
     const g = this.game();
-    if (!g?.escMenu || g.escMenu.isOpen) this.tapKeyEvent("Escape");
+    if (!g || g.isEscMenuOpen) this.tapKeyEvent("Escape");
 
     this.setMenuOpen(false);
 
@@ -406,10 +419,10 @@ export class VirtualKeyMapping {
     window.setTimeout(() => {
       const g = this.game();
 
-      if (this.destroyed || !g?.escMenu?.isOpen) return;
+      if (this.destroyed || !g?.isEscMenuOpen) return;
 
       try {
-        g.escMenu.close();
+        g.closeEscMenu?.();
       } catch {
         // ignore
       }
@@ -493,9 +506,9 @@ export class VirtualKeyMapping {
     if (!held) this.resetJoystick();
   }
 
-  /** The Game instance exposed by main.ts (window.__pb), if any. */
-  private game(): any {
-    return (window as unknown as { __pb?: any }).__pb;
+  /** Registered Game instance from main.ts, if any. */
+  private game(): VirtualGameHandle | null {
+    return activeGameHandle;
   }
 
   private fakePointerLockChange(): void {
@@ -520,7 +533,7 @@ export class VirtualKeyMapping {
     if (!this.playing || !this.enabled) return;
 
     const g = this.game();
-    const open = g?.escMenu ? !!g.escMenu.isOpen : this.localMenu;
+    const open = g ? !!g.isEscMenuOpen : this.localMenu;
 
     if (open === this.paused) return;
 

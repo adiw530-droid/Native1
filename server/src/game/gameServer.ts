@@ -37,7 +37,7 @@ import * as voteKick from "./voteKick.ts";
 import * as voteLeader from "./voteLeader.ts";
 import { handleBugReport } from "./bugReports.ts";
 import { signalGate, signalKey } from "../web/signal.ts";
-import { readEnterTicket } from "../web/signalTicket.ts";
+import { consumeTicketJti, readEnterTicketClaims } from "../web/signalTicket.ts";
 
 const log = (m: string) => console.log(`${new Date().toISOString()} [game-ts] ${m}`);
 
@@ -106,8 +106,9 @@ export async function handleUserEnter(c: GameClient, r: PacketReader): Promise<v
   // [web]the C# trusted the playerId because its Auth had told this Game about the login (internal sync).
   // Here the proof is the enter ticket the Auth handed to the client at LOGIN (web/signalTicket.ts), sent as a WS text frame
   // before this packet (web/wsSocket.ts); a raw TCP socket has none and is refused. Same answer as the C# refusal (FAIL).
-  const t = readEnterTicket((c.session.sock as { enterTicket?: string | null }).enterTicket);
-  if (t !== playerId) return refuse(t === null ? "no valid enter ticket" : `ticket of pid ${t}`);
+  const claims = readEnterTicketClaims((c.session.sock as { enterTicket?: string | null }).enterTicket);
+  if (!claims || claims.playerId !== playerId) return refuse(!claims ? "no valid enter ticket" : `ticket of pid ${claims.playerId}`);
+  if (!consumeTicketJti(claims.jti, claims.exp)) return refuse("replayed enter ticket");
   // one Game session per account, as the original's Auth guaranteed: the live one is kicked (DRIVE_AWAY_LOGIN), this one refused
   if (entering.has(playerId)) return refuse("already entering");
   if (kickGameSession(playerId)) return refuse("account already in a Game session (that one kicked)");
