@@ -43,8 +43,22 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run JVM unit tests
-        run: ./gradlew --no-daemon testDebugUnitTest
+      - name: Run JVM unit tests (retry transient repository failures)
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            echo "JVM unit test attempt ${attempt}/3"
+            if ./gradlew --no-daemon --refresh-dependencies testDebugUnitTest; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              delay=$((attempt * 30))
+              echo "Gradle failed; retrying in ${delay}s (this also covers temporary Maven Central HTTP 429 responses)."
+              sleep "$delay"
+            fi
+          done
+          echo "JVM unit tests failed after 3 attempts."
+          exit 1
 
       - name: Assemble debug APK
         run: ./gradlew --no-daemon assembleDebug
