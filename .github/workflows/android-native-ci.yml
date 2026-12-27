@@ -48,7 +48,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             echo "JVM unit test attempt ${attempt}/3"
-            if ./gradlew --no-daemon --refresh-dependencies testDebugUnitTest; then
+            if ./gradlew --no-daemon testDebugUnitTest; then
               exit 0
             fi
             if [ "$attempt" -lt 3 ]; then
